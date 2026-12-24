@@ -8,7 +8,7 @@ A CPU inference engine for Llama-family models in GGUF files, in about 5,200 lin
 
 ## Try it in a minute
 
-You need Rust 1.90 or newer. The model download is about 650 MB for all six files; `scripts/fetch-models.sh models SmolLM2-135M-Instruct-Q8_0` fetches the one used below (145 MB).
+You need Rust 1.90 or newer (built and tested here with 1.100). The model download is about 650 MB for all six files; `scripts/fetch-models.sh models SmolLM2-135M-Instruct-Q8_0` fetches the one used below (145 MB).
 
 ```sh
 cargo build --release
@@ -67,13 +67,13 @@ Checked against llama.cpp build 13681 (commit `1d113fe07`, CPU only, the `ghcr.i
 | stories15M Q8_0 | 160 | 155 | 0.28 | 0.055 |
 | stories15M Q4_0 | 160 | 157 | 0.46 | 0.058 |
 
-Float files agree to about a thousandth. Quantised files do not agree that closely, and I could not make them. What I found:
+On the float files the mean difference is about a thousandth and the largest 0.014. Quantised files do not agree that closely, and I could not make them. What I found:
 
-* The first layer matches closely: the sums of its outputs agree to three or four significant digits. Later layers drift apart, as the next point suggests they would.
+* The first layer matches closely: on SmolLM2 Q8_0, for one prompt, the sums of its outputs agree to three or four significant digits. Later layers drift apart, as the next point suggests they would.
 * The 8-bit rounding of activations is a step function. A difference of one unit in the last place, from adding floats in a different order, can flip one rounding and move the logits by a few hundredths. protostar's own scalar and AVX2 kernels, which differ in nothing but summation order, show the same spread against each other on the same file (`examples/refcheck.rs kernels`): mean 0.087 on SmolLM2 Q8_0, 0.085 on Q4_0, 0.039 on stories15M Q8_0, and 0.00001 on the F16 file where nothing is rounded to 8 bits.
 * So the quantised differences look like noise of that kind, not a bug in one kernel. That is a conclusion from these measurements, not a proof. I did not find a way to make the two engines round identically.
 
-Top-1 agreement on the quantised files is 95–97%; the disagreements are cases where two tokens were close.
+Top-1 agreement on the quantised files is 97–98%.
 
 ## Speed and memory
 
@@ -107,14 +107,14 @@ Conditions, which matter a great deal here:
 What I take from this, and no more:
 
 * **Memory** does not depend on load, so it is the figure to trust. protostar's peak resident memory is close to the file size plus a few MiB, and 5–40% below llama.cpp's on these files.
-* **Speed**: llama.cpp was faster in most cells, often by a clear factor on prompt processing. The load on this machine is too high to say by how much. protostar's kernels are the AVX2 integer and float dot products and nothing more; I have not tuned them further.
-* The 4-thread rows are mostly slower than the 1-thread rows. With the CPUs oversubscribed, a thread that is waiting for a descheduled one wastes its time slice. I did not measure the thread scaling on an idle machine.
+* **Speed**: llama.cpp had the higher prompt rate in 11 of the 12 rows and the higher generation rate in 8 of 12; on prompts the gap is often several times. The load on this machine is too high to say by how much. protostar's kernels are the AVX2 integer and float dot products and nothing more; I have not tuned them further.
+* For protostar, generation is slower at 4 threads than at 1 on every file, and so is prompt processing on the stories files. With the CPUs oversubscribed, a thread that waits for a descheduled one wastes its time slice; that is my reading, not something I isolated. I did not measure thread scaling on an idle machine.
 * `--kernels scalar` is slower than AVX2; I did not measure by how much.
 
 ## Design decisions
 
 * **No dependencies for the maths.** The only runtime dependencies are `memmap2` and `unicode-general-category`. Kernels, threads, tokenizers and sampling are in the repository, so everything a token passes through can be read.
-* **Weights stay in the file.** Loading maps the file and checks it. A 270 MB model is ready in milliseconds and its pages are shared with the page cache.
+* **Weights stay in the file.** Loading maps the file and checks it; nothing is copied or converted, so resident memory stays close to the file size and the pages are shared with the page cache.
 * **Results do not depend on the thread count.** Each output value is computed by one thread in a fixed order. Seeds reproduce text on a laptop and on a server.
 * **`unsafe` in three small modules.** `mmap.rs`, `pool.rs` and `kernels/avx2.rs`; each block has a `SAFETY:` comment and the unsafe kernels are tested against the safe ones with property tests.
 * **The scalar kernels are the specification.** The AVX2 kernels must agree with them within `2·n·ε·Σ|terms|`; the integer part of a quantised dot product is exact on both sides.
@@ -125,7 +125,7 @@ What I take from this, and no more:
 * Architecture: Llama only. I tested two models, SmolLM2-135M-Instruct and stories15M; no larger model has been run. No sliding-window attention, no mixture-of-experts, no other architectures. Rope scaling: none or linear.
 * Formats: F32, F16, Q8_0, Q4_0, Q4_1. No K-quants (`Q4_K_M` and friends), no I-quants. A file using them is refused with a message.
 * Tokenizers: SentencePiece-style (`llama`) and byte-level BPE (`gpt2`) with the `gpt-2`, `smollm` and `llama3` pre-tokenizers. Other pre-tokenizer names are refused.
-* x86-64 with AVX2 gets the fast kernels. Everything else runs the scalar ones, which are several times slower. No NEON, no AVX-512, no GPU.
+* x86-64 with AVX2 gets the fast kernels. Everything else runs the scalar ones, which are slower. No NEON, no AVX-512, no GPU.
 * The KV cache is f32, 4 bytes per value. Long contexts on bigger models cost memory accordingly; the context is capped at 2048 by default (`--ctx`).
 * One conversation at a time. There is no server.
 * Quantised files do not reproduce llama.cpp's logits exactly (see above). Float files do, to about 0.01.
@@ -135,7 +135,7 @@ What I take from this, and no more:
 ## Tests
 
 ```sh
-cargo test                       # 63 tests; a few seconds once built
+cargo test                       # 64 tests; a few seconds once built
 PROTOSTAR_MODELS=models cargo test --test tokenizer   # also compares ids with llama.cpp's, from files
 scripts/compare-llamacpp.sh models                     # needs docker; compares logits live
 ```
