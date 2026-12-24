@@ -1,0 +1,60 @@
+[package]
+name = "protostar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A small CPU inference engine for GGUF Llama-family language models, with a view into every token the model chooses"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["llm", "gguf", "inference", "llama", "simd"]
+categories = ["command-line-utilities", "science"]
+exclude = ["/assets", "/models", "/scripts", "/docs"]
+
+[lib]
+name = "protostar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "protostar"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9.12"
+unicode-general-category = "1.1.0"
+
+[dev-dependencies]
+half = "2.7.1"
+proptest = "1.12.0"
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.test]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true

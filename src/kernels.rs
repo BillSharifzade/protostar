@@ -1,0 +1,290 @@
+//! Dot-product kernels, one portable and one AVX2, selected at run time.
+//!
+//! A [`Kernels`] value is a table of function pointers. [`Kernels::avx2`] returns a table only
+//! if the running CPU reports AVX2, FMA and F16C, which is what makes the safe wrappers in
+//! `avx2` sound. The scalar table works everywhere and is the specification the AVX2 table
+//! is tested against.
+
+use crate::gguf::DType;
+use crate::quant::{QK, f16_to_f32, le_u16};
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+/// Which kernels to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// AVX2 if the CPU has it, otherwise scalar.
+    #[default]
+    Auto,
+    /// Portable code only.
+    Scalar,
+    /// AVX2 only; selecting it on a CPU without AVX2 is an error.
+    Avx2,
+}
+
+impl std::str::FromStr for Choice {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "scalar" => Ok(Self::Scalar),
+            "avx2" => Ok(Self::Avx2),
+            other => Err(format!("unknown kernel set {other:?} (expected auto, scalar or avx2)")),
+        }
+    }
+}
+
+/// The kernel table.
+#[derive(Clone, Copy)]
+pub struct Kernels {
+    name: &'static str,
+    dot_f32: fn(&[f32], &[f32]) -> f32,
+    dot_f32w: fn(&[u8], &[f32]) -> f32,
+    dot_f16: fn(&[u8], &[f32]) -> f32,
+    dot_q8_0: fn(&[u8], &[f32], &[i8]) -> f32,
+    dot_q4_0: fn(&[u8], &[f32], &[i8]) -> f32,
+    axpy: fn(f32, &[f32], &mut [f32]),
+}
+
+impl std::fmt::Debug for Kernels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Kernels({})", self.name)
+    }
+}
+
+impl Kernels {
+    /// The portable kernels.
+    pub fn scalar() -> Self {
+        Self { name: "scalar", dot_f32, dot_f32w, dot_f16, dot_q8_0, dot_q4_0, axpy }
+    }
+
+    /// The AVX2 kernels, if this CPU can run them.
+    pub fn avx2() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            avx2::table()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
+        }
+    }
+
+    /// Resolves a [`Choice`].
+    pub fn select(choice: Choice) -> Result<Self, String> {
+        match choice {
+            Choice::Scalar => Ok(Self::scalar()),
+            Choice::Auto => Ok(Self::avx2().unwrap_or_else(Self::scalar)),
+            Choice::Avx2 => Self::avx2().ok_or_else(|| "this CPU does not report AVX2, FMA and F16C".to_owned()),
+        }
+    }
+
+    /// `"scalar"` or `"avx2"`.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Dot product of two `f32` slices of equal length.
+    #[inline]
+    pub fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 {
+        (self.dot_f32)(a, b)
+    }
+
+    /// `y += a * x`.
+    #[inline]
+    pub fn axpy(&self, a: f32, x: &[f32], y: &mut [f32]) {
+        (self.axpy)(a, x, y);
+    }
+
+    /// Dot product of one weight row (`row`, in `dtype`'s layout) with an activation row.
+    ///
+    /// `xf` is the activation as `f32`; `xs` and `xq` are the same activation quantised to
+    /// Q8_0 (scales and values). Which of them is read depends on `dtype`.
+    #[inline]
+    pub fn dot_row(&self, dtype: DType, row: &[u8], xf: &[f32], xs: &[f32], xq: &[i8]) -> f32 {
+        match dtype {
+            DType::F32 => (self.dot_f32w)(row, xf),
+            DType::F16 => (self.dot_f16)(row, xf),
+            DType::Q8_0 => (self.dot_q8_0)(row, xs, xq),
+            DType::Q4_0 => (self.dot_q4_0)(row, xs, xq),
+        }
+    }
+}
+
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    // Eight independent partial sums, combined at the end, so the compiler can vectorise.
+    let mut acc = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+pub(crate) fn dot_f32w(w: &[u8], x: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (cw, cx) = (w.chunks_exact(32), x.chunks_exact(8));
+    let tail: f32 = cw
+        .remainder()
+        .chunks_exact(4)
+        .zip(cx.remainder())
+        .map(|(c, x)| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * x)
+        .sum();
+    for (wc, xc) in cw.zip(cx) {
+        for i in 0..8 {
+            acc[i] += f32::from_le_bytes([wc[4 * i], wc[4 * i + 1], wc[4 * i + 2], wc[4 * i + 3]]) * xc[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+pub(crate) fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
+    w.chunks_exact(2).zip(x).map(|(h, x)| f16_to_f32(le_u16(h)) * x).sum()
+}
+
+pub(crate) fn dot_q8_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
+    let mut sum = 0.0f32;
+    for ((wb, &dx), xb) in w.chunks_exact(34).zip(xs).zip(xq.chunks_exact(QK)) {
+        let dw = f16_to_f32(le_u16(wb));
+        let isum: i32 = wb.iter().skip(2).zip(xb).map(|(&a, &b)| i32::from(a as i8) * i32::from(b)).sum();
+        sum += dw * dx * isum as f32;
+    }
+    sum
+}
+
+pub(crate) fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
+    let mut sum = 0.0f32;
+    for ((wb, &dx), xb) in w.chunks_exact(18).zip(xs).zip(xq.chunks_exact(QK)) {
+        let dw = f16_to_f32(le_u16(wb));
+        let (lo, hi) = xb.split_at(QK / 2);
+        let mut isum = 0i32;
+        for ((&q, &xl), &xh) in wb.iter().skip(2).zip(lo).zip(hi) {
+            isum += (i32::from(q & 0x0f) - 8) * i32::from(xl) + (i32::from(q >> 4) - 8) * i32::from(xh);
+        }
+        sum += dw * dx * isum as f32;
+    }
+    sum
+}
+
+pub(crate) fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    for (y, x) in y.iter_mut().zip(x) {
+        *y += a * x;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{Q8Batch, decode_row, encode};
+    use proptest::prelude::*;
+
+    /// Both kernel sets must agree to within the rounding error of reordered f32 sums.
+    ///
+    /// Integer parts are exact in both, so the only difference is the order of float additions.
+    /// A sum of `n` terms in any order is within `(n - 1) * EPSILON * sum(|term|)` of the exact
+    /// value, so two orders differ by at most twice that. The test uses `2 * n * EPSILON`.
+    fn tolerance(n: usize, abs_sum: f32) -> f32 {
+        2.0 * n as f32 * f32::EPSILON * abs_sum + 1e-30
+    }
+
+    fn avx2_or_skip() -> Option<Kernels> {
+        let k = Kernels::avx2();
+        if k.is_none() {
+            eprintln!("AVX2 not available: skipping SIMD comparison");
+        }
+        k
+    }
+
+    proptest! {
+        #[test]
+        fn dot_f32_agrees(v in proptest::collection::vec((-100.0f32..100.0, -100.0f32..100.0), 0..700)) {
+            let Some(simd) = avx2_or_skip() else { return Ok(()) };
+            let (a, b): (Vec<f32>, Vec<f32>) = v.into_iter().unzip();
+            let s = Kernels::scalar().dot_f32(&a, &b);
+            let v = simd.dot_f32(&a, &b);
+            let abs: f32 = a.iter().zip(&b).map(|(x, y)| (x * y).abs()).sum();
+            prop_assert!((s - v).abs() <= tolerance(a.len(), abs), "{s} vs {v}");
+        }
+
+        #[test]
+        fn axpy_agrees(a in -10.0f32..10.0, x in proptest::collection::vec(-100.0f32..100.0, 0..300)) {
+            let Some(simd) = avx2_or_skip() else { return Ok(()) };
+            let mut y1: Vec<f32> = x.iter().map(|v| v * 0.5).collect();
+            let mut y2 = y1.clone();
+            Kernels::scalar().axpy(a, &x, &mut y1);
+            simd.axpy(a, &x, &mut y2);
+            for (p, q) in y1.iter().zip(&y2) {
+                // fma rounds once, the scalar form twice: one extra rounding of the product.
+                prop_assert!((p - q).abs() <= 2.0 * f32::EPSILON * (p.abs() + q.abs()) + 1e-5, "{p} vs {q}");
+            }
+        }
+
+        #[test]
+        fn quantised_dots_agree(
+            blocks in 1usize..24,
+            seed in any::<u64>(),
+            scale in 0.001f32..50.0,
+        ) {
+            let Some(simd) = avx2_or_skip() else { return Ok(()) };
+            let n = blocks * QK;
+            let mut state = seed | 1;
+            let mut next = move || {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+            };
+            let w: Vec<f32> = (0..n).map(|_| next() * scale).collect();
+            let x: Vec<f32> = (0..n).map(|_| next() * 3.0).collect();
+            let mut q = Q8Batch::default();
+            q.quantize(&x, n);
+            let (xs, xq) = q.row(0);
+            for dtype in [DType::F32, DType::Q8_0, DType::Q4_0, DType::F16] {
+                let row = encode(dtype, &w).unwrap();
+                let s = Kernels::scalar().dot_row(dtype, &row, &x, xs, xq);
+                let v = simd.dot_row(dtype, &row, &x, xs, xq);
+                // Magnitude of the terms, from the decoded weights.
+                let mut dec = vec![0.0; n];
+                decode_row(dtype, &row, &mut dec);
+                let abs: f32 = dec.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>() * 1.1;
+                prop_assert!((s - v).abs() <= tolerance(n, abs), "{dtype:?}: {s} vs {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_blocks_do_not_saturate() {
+        // All weights -128 and activations 127: the largest products maddubs sees.
+        let Some(simd) = avx2_or_skip() else { return };
+        let mut row = Vec::new();
+        for _ in 0..4 {
+            row.extend_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+            row.extend(std::iter::repeat_n(0x80u8, 32));
+        }
+        let xs = vec![1.0f32; 4];
+        let xq = vec![127i8; 128];
+        let want = Kernels::scalar().dot_row(DType::Q8_0, &row, &[], &xs, &xq);
+        let got = simd.dot_row(DType::Q8_0, &row, &[], &xs, &xq);
+        assert_eq!(want, -128.0 * 127.0 * 128.0);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn quantised_dot_approximates_float_dot() {
+        let n = 256;
+        let w: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i * 53 % 97) as f32 - 48.0) / 48.0).collect();
+        let exact: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum();
+        let mut q = Q8Batch::default();
+        q.quantize(&x, n);
+        let (xs, xq) = q.row(0);
+        let k = Kernels::scalar();
+        for (dtype, tol) in [(DType::F32, 1e-4), (DType::F16, 0.05), (DType::Q8_0, 0.1), (DType::Q4_0, 1.5)] {
+            let row = encode(dtype, &w).unwrap();
+            let got = k.dot_row(dtype, &row, &x, xs, xq);
+            assert!((got - exact).abs() < tol, "{dtype:?}: {got} vs {exact}");
+        }
+    }
+}
