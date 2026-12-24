@@ -93,11 +93,15 @@ pub struct Q8Batch {
 impl Q8Batch {
     /// Quantises `x`, interpreted as rows of `cols` elements.
     pub fn quantize(&mut self, x: &[f32], cols: usize) {
-        debug_assert!(cols % QK == 0 && cols > 0 && x.len() % cols == 0);
-        self.cols = cols;
-        self.rows = x.len() / cols;
         self.scales.clear();
         self.qs.clear();
+        if cols == 0 || cols % QK != 0 || x.len() % cols != 0 {
+            self.cols = 0;
+            self.rows = 0;
+            return;
+        }
+        self.cols = cols;
+        self.rows = x.len() / cols;
         self.qs.reserve(x.len());
         for block in x.chunks_exact(QK) {
             let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
