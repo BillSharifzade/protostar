@@ -30,9 +30,12 @@ fn reference_logits(g: &Gguf, m: &Model, tokens: &[u32]) -> Vec<f64> {
         let ms = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
         x.iter().zip(w).map(|(v, w)| v / (ms + f64::from(c.rms_eps)).sqrt() * w).collect::<Vec<_>>()
     };
-    let mv = |w: &[f64], x: &[f64], rows: usize| (0..rows).map(|r| (0..x.len()).map(|i| w[r * x.len() + i] * x[i]).sum::<f64>()).collect::<Vec<_>>();
+    let mv = |w: &[f64], x: &[f64], rows: usize| {
+        (0..rows).map(|r| (0..x.len()).map(|i| w[r * x.len() + i] * x[i]).sum::<f64>()).collect::<Vec<_>>()
+    };
     let embd = get("token_embd.weight");
-    let mut xs: Vec<Vec<f64>> = tokens.iter().map(|&t| embd[t as usize * c.n_embd..(t as usize + 1) * c.n_embd].to_vec()).collect();
+    let mut xs: Vec<Vec<f64>> =
+        tokens.iter().map(|&t| embd[t as usize * c.n_embd..(t as usize + 1) * c.n_embd].to_vec()).collect();
     let mut keys: Vec<Vec<Vec<f64>>> = vec![Vec::new(); c.n_layer];
     let mut vals: Vec<Vec<Vec<f64>>> = vec![Vec::new(); c.n_layer];
     let rope = |v: &mut [f64], pos: usize| {
@@ -48,7 +51,8 @@ fn reference_logits(g: &Gguf, m: &Model, tokens: &[u32]) -> Vec<f64> {
     };
     for l in 0..c.n_layer {
         let p = |n: &str| format!("blk.{l}.{n}.weight");
-        let (an, wq, wk, wv, wo) = (get(&p("attn_norm")), get(&p("attn_q")), get(&p("attn_k")), get(&p("attn_v")), get(&p("attn_output")));
+        let (an, wq, wk, wv, wo) =
+            (get(&p("attn_norm")), get(&p("attn_q")), get(&p("attn_k")), get(&p("attn_v")), get(&p("attn_output")));
         let (fnm, wg, wu, wd) = (get(&p("ffn_norm")), get(&p("ffn_gate")), get(&p("ffn_up")), get(&p("ffn_down")));
         for (pos, x) in xs.iter_mut().enumerate() {
             let h = norm(x, &an);
@@ -63,7 +67,12 @@ fn reference_logits(g: &Gguf, m: &Model, tokens: &[u32]) -> Vec<f64> {
             for head in 0..nh {
                 let g = head / (nh / nkv);
                 let qh = &q[head * hd..(head + 1) * hd];
-                let sc: Vec<f64> = keys[l].iter().map(|k| k[g * hd..(g + 1) * hd].iter().zip(qh).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt()).collect();
+                let sc: Vec<f64> = keys[l]
+                    .iter()
+                    .map(|k| {
+                        k[g * hd..(g + 1) * hd].iter().zip(qh).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt()
+                    })
+                    .collect();
                 let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
                 let e: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
                 let z: f64 = e.iter().sum();
@@ -99,7 +108,9 @@ const PROMPT: [u32; 9] = [5, 99, 17, 200, 3, 41, 41, 7, 120];
 fn forward_matches_an_f64_reference_for_every_dtype() {
     // Tolerance relative to the spread of the logits. Float weights differ only by rounding;
     // quantised weights also quantise the activations to 8 bits.
-    for (dtype, tol) in [(DType::F32, 2e-4), (DType::F16, 2e-4), (DType::Q8_0, 0.03), (DType::Q4_0, 0.03)] {
+    for (dtype, tol) in
+        [(DType::F32, 2e-4), (DType::F16, 2e-4), (DType::Q8_0, 0.03), (DType::Q4_0, 0.03), (DType::Q4_1, 0.03)]
+    {
         let (g, m) = load(&Options { dtype, ..Options::default() });
         let want = reference_logits(&g, &m, &PROMPT);
         let got = logits_of(&m, 2, Choice::Auto, &PROMPT);
@@ -125,7 +136,7 @@ fn tied_embeddings_work() {
 
 #[test]
 fn results_do_not_depend_on_the_number_of_threads() {
-    for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0] {
+    for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0, DType::Q4_1] {
         let (_, m) = load(&Options { dtype, ..Options::default() });
         let one = logits_of(&m, 1, Choice::Auto, &PROMPT);
         for threads in [2, 3, 7] {
@@ -139,7 +150,7 @@ fn simd_and_scalar_models_agree() {
     if protostar::kernels::Kernels::avx2().is_none() {
         return;
     }
-    for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0] {
+    for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0, DType::Q4_1] {
         let (_, m) = load(&Options { dtype, ..Options::default() });
         let a = logits_of(&m, 2, Choice::Scalar, &PROMPT);
         let b = logits_of(&m, 2, Choice::Avx2, &PROMPT);

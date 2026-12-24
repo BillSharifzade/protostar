@@ -20,6 +20,7 @@ pub(super) fn table() -> Option<Kernels> {
             dot_f16: dot_f16_entry,
             dot_q8_0: dot_q8_0_entry,
             dot_q4_0: dot_q4_0_entry,
+            dot_q4_1: dot_q4_1_entry,
             axpy: axpy_entry,
         })
     } else {
@@ -48,6 +49,10 @@ fn dot_q8_0_entry(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
 fn dot_q4_0_entry(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     // SAFETY: as above.
     unsafe { dot_q4_0(w, xs, xq) }
+}
+fn dot_q4_1_entry(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
+    // SAFETY: as above.
+    unsafe { dot_q4_1(w, xs, xq) }
 }
 fn axpy_entry(a: f32, x: &[f32], y: &mut [f32]) {
     // SAFETY: as above.
@@ -175,6 +180,29 @@ fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
         let q = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), eight);
         let p = _mm256_cvtepi32_ps(dot_i8x32(q, xv));
         acc = _mm256_fmadd_ps(p, _mm256_set1_ps(dw * dx), acc);
+    }
+    hsum(acc)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
+    let mut acc = _mm256_setzero_ps();
+    let mask = _mm_set1_epi8(0x0f);
+    let ones8 = _mm256_set1_epi8(1);
+    let ones16 = _mm256_set1_epi16(1);
+    for ((wb, &dx), xb) in w.chunks_exact(20).zip(xs).zip(xq.chunks_exact(QK)) {
+        let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
+        let mw = crate::quant::f16_to_f32(crate::quant::le_u16(wb.get(2..).unwrap_or(&[])));
+        // SAFETY: `wb` has 20 bytes: 16 nibble bytes start at offset 4. `xb` has 32 values.
+        let (raw, xv) = unsafe { (_mm_loadu_si128(wb.as_ptr().add(4).cast()), _mm256_loadu_si256(xb.as_ptr().cast())) };
+        let lo = _mm_and_si128(raw, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask);
+        let q = _mm256_set_m128i(hi, lo);
+        // Nibbles are unsigned 0..15, so they can be the first operand of maddubs directly.
+        let qx = _mm256_madd_epi16(_mm256_maddubs_epi16(q, xv), ones16);
+        let xsum = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(qx), _mm256_set1_ps(dw * dx), acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(xsum), _mm256_set1_ps(mw * dx), acc);
     }
     hsum(acc)
 }

@@ -301,10 +301,10 @@ impl Model {
         for l in &layers {
             for m in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down] {
                 weight_bytes += m.n_bytes();
-                uses_q8 |= matches!(m.dtype, DType::Q4_0 | DType::Q8_0);
+                uses_q8 |= matches!(m.dtype, DType::Q4_0 | DType::Q4_1 | DType::Q8_0);
             }
         }
-        uses_q8 |= matches!(output.dtype, DType::Q4_0 | DType::Q8_0);
+        uses_q8 |= matches!(output.dtype, DType::Q4_0 | DType::Q4_1 | DType::Q8_0);
         let name = g.get("general.name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         Ok(Self {
             config: Config {
@@ -670,7 +670,7 @@ fn matmul(rt: &Runtime, w: &Matrix, x: &[f32], xq: &Q8Batch, n: usize, out: &mut
     let k = &rt.kernels;
     let chunk = rows.div_ceil(rt.pool.threads() * 4).max(4);
     out.resize(n * rows, 0.0);
-    let quantised = matches!(w.dtype, DType::Q4_0 | DType::Q8_0);
+    let quantised = matches!(w.dtype, DType::Q4_0 | DType::Q4_1 | DType::Q8_0);
     let act = |t: usize| -> (&[f32], &[f32], &[i8]) {
         let (xs, xi) = if quantised { xq.row(t) } else { (&[][..], &[][..]) };
         (x.get(t * cols..(t + 1) * cols).unwrap_or(&[]), xs, xi)

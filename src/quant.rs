@@ -4,11 +4,12 @@
 //! Layouts are those of `ggml-common.h`:
 //!
 //! * `block_q8_0`: `f16 d; i8 qs[32]` (34 bytes), value `qs[j] * d`.
+//! * `block_q4_1`: `f16 d; f16 m; u8 qs[16]` (20 bytes), nibbles as in Q4_0, value `nibble * d + m`.
 //! * `block_q4_0`: `f16 d; u8 qs[16]` (18 bytes). Element `j` is the low nibble of `qs[j]` and
 //!   element `j + 16` its high nibble, value `(nibble - 8) * d`.
 //!
-//! The quantisers reproduce `quantize_row_q8_0_ref` and `quantize_row_q4_0_ref` so that
-//! activations are rounded the way the reference implementation rounds them.
+//! The weight quantisers reproduce `quantize_row_q8_0_ref`, `quantize_row_q4_0_ref` and
+//! `quantize_row_q4_1_ref`. Activations are quantised the way `ggml`'s AVX2 code does it.
 
 use crate::gguf::DType;
 
@@ -106,9 +107,13 @@ impl Q8Batch {
         for block in x.chunks_exact(QK) {
             let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let d = amax / 127.0;
-            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            // As in the AVX2 path of ggml: scale by 127 / amax and round half to even. The reference
+            // `quantize_row_q8_0_ref` multiplies by 1 / d and rounds half away from zero; the two
+            // differ only on exact ties, but a few flipped ties are enough to move a sensitive
+            // model's logits by a few hundredths.
+            let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
             self.scales.push(f16_to_f32(f32_to_f16(d)));
-            self.qs.extend(block.iter().map(|v| (v * id).round() as i8));
+            self.qs.extend(block.iter().map(|v| (v * id).round_ties_even() as i8));
         }
     }
 
@@ -160,6 +165,26 @@ pub fn encode_q4_0(x: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Encodes `x` (a multiple of 32 long) into Q4_1 blocks.
+pub fn encode_q4_1(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(x.len() / QK * 20);
+    for block in x.chunks_exact(QK) {
+        let min = block.iter().copied().fold(f32::MAX, f32::min);
+        let max = block.iter().copied().fold(f32::MIN, f32::max);
+        let d = (max - min) / 15.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(min).to_le_bytes());
+        let (lo, hi) = block.split_at(QK / 2);
+        for (a, b) in lo.iter().zip(hi) {
+            let qa = (((a - min) * id + 0.5) as i32).clamp(0, 15) as u8;
+            let qb = (((b - min) * id + 0.5) as i32).clamp(0, 15) as u8;
+            out.push(qa | (qb << 4));
+        }
+    }
+    out
+}
+
 /// Encodes `x` as `dtype`. Fails if `x.len()` is not a whole number of blocks.
 pub fn encode(dtype: DType, x: &[f32]) -> Option<Vec<u8>> {
     if x.len() % dtype.block_len() != 0 {
@@ -170,6 +195,7 @@ pub fn encode(dtype: DType, x: &[f32]) -> Option<Vec<u8>> {
         DType::F16 => x.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
         DType::Q8_0 => encode_q8_0(x),
         DType::Q4_0 => encode_q4_0(x),
+        DType::Q4_1 => encode_q4_1(x),
     })
 }
 
@@ -191,6 +217,17 @@ pub fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) {
                 let d = f16_to_f32(le_u16(b));
                 for (o, &q) in o.iter_mut().zip(b.iter().skip(2)) {
                     *o = f32::from(q as i8) * d;
+                }
+            }
+        }
+        DType::Q4_1 => {
+            for (o, b) in out.chunks_exact_mut(QK).zip(row.chunks_exact(20)) {
+                let d = f16_to_f32(le_u16(b));
+                let m = f16_to_f32(le_u16(b.get(2..).unwrap_or(&[])));
+                let (lo, hi) = o.split_at_mut(QK / 2);
+                for ((l, h), &q) in lo.iter_mut().zip(hi.iter_mut()).zip(b.iter().skip(4)) {
+                    *l = f32::from(q & 0x0f) * d + m;
+                    *h = f32::from(q >> 4) * d + m;
                 }
             }
         }
@@ -243,6 +280,21 @@ mod tests {
                 let step = amax / 127.0;
                 for (a, c) in x.iter().zip(y) {
                     prop_assert!((a - c).abs() <= step * 0.51 + amax * 1e-3, "block {b}: {a} vs {c}");
+                }
+            }
+        }
+
+        #[test]
+        fn q4_1_round_trip_error_is_bounded(v in proptest::collection::vec(-10.0f32..10.0, 32..=256)) {
+            let n = v.len() / QK * QK;
+            let v = &v[..n];
+            let enc = encode_q4_1(v);
+            let mut dec = vec![0.0; n];
+            decode_row(DType::Q4_1, &enc, &mut dec);
+            for (x, y) in v.chunks(QK).zip(dec.chunks(QK)) {
+                let range = x.iter().fold(f32::MIN, |m, a| m.max(*a)) - x.iter().fold(f32::MAX, |m, a| m.min(*a));
+                for (a, c) in x.iter().zip(y) {
+                    prop_assert!((a - c).abs() <= range / 15.0 * 0.51 + range * 2e-3 + 1e-3, "{a} vs {c}");
                 }
             }
         }

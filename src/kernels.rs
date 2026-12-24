@@ -44,6 +44,7 @@ pub struct Kernels {
     dot_f16: fn(&[u8], &[f32]) -> f32,
     dot_q8_0: fn(&[u8], &[f32], &[i8]) -> f32,
     dot_q4_0: fn(&[u8], &[f32], &[i8]) -> f32,
+    dot_q4_1: fn(&[u8], &[f32], &[i8]) -> f32,
     axpy: fn(f32, &[f32], &mut [f32]),
 }
 
@@ -56,7 +57,7 @@ impl std::fmt::Debug for Kernels {
 impl Kernels {
     /// The portable kernels.
     pub fn scalar() -> Self {
-        Self { name: "scalar", dot_f32, dot_f32w, dot_f16, dot_q8_0, dot_q4_0, axpy }
+        Self { name: "scalar", dot_f32, dot_f32w, dot_f16, dot_q8_0, dot_q4_0, dot_q4_1, axpy }
     }
 
     /// The AVX2 kernels, if this CPU can run them.
@@ -108,6 +109,7 @@ impl Kernels {
             DType::F16 => (self.dot_f16)(row, xf),
             DType::Q8_0 => (self.dot_q8_0)(row, xs, xq),
             DType::Q4_0 => (self.dot_q4_0)(row, xs, xq),
+            DType::Q4_1 => (self.dot_q4_1)(row, xs, xq),
         }
     }
 }
@@ -166,6 +168,22 @@ pub(crate) fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
             isum += (i32::from(q & 0x0f) - 8) * i32::from(xl) + (i32::from(q >> 4) - 8) * i32::from(xh);
         }
         sum += dw * dx * isum as f32;
+    }
+    sum
+}
+
+pub(crate) fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
+    let mut sum = 0.0f32;
+    for ((wb, &dx), xb) in w.chunks_exact(20).zip(xs).zip(xq.chunks_exact(QK)) {
+        let dw = f16_to_f32(le_u16(wb));
+        let mw = f16_to_f32(le_u16(wb.get(2..).unwrap_or(&[])));
+        let (lo, hi) = xb.split_at(QK / 2);
+        let (mut qx, mut x_sum) = (0i32, 0i32);
+        for ((&q, &xl), &xh) in wb.iter().skip(4).zip(lo).zip(hi) {
+            qx += i32::from(q & 0x0f) * i32::from(xl) + i32::from(q >> 4) * i32::from(xh);
+            x_sum += i32::from(xl) + i32::from(xh);
+        }
+        sum += dx * (dw * qx as f32 + mw * x_sum as f32);
     }
     sum
 }
@@ -241,7 +259,7 @@ mod tests {
             let mut q = Q8Batch::default();
             q.quantize(&x, n);
             let (xs, xq) = q.row(0);
-            for dtype in [DType::F32, DType::Q8_0, DType::Q4_0, DType::F16] {
+            for dtype in [DType::F32, DType::Q8_0, DType::Q4_0, DType::Q4_1, DType::F16] {
                 let row = encode(dtype, &w).unwrap();
                 let s = Kernels::scalar().dot_row(dtype, &row, &x, xs, xq);
                 let v = simd.dot_row(dtype, &row, &x, xs, xq);
@@ -281,7 +299,9 @@ mod tests {
         q.quantize(&x, n);
         let (xs, xq) = q.row(0);
         let k = Kernels::scalar();
-        for (dtype, tol) in [(DType::F32, 1e-4), (DType::F16, 0.05), (DType::Q8_0, 0.1), (DType::Q4_0, 1.5)] {
+        for (dtype, tol) in
+            [(DType::F32, 1e-4), (DType::F16, 0.05), (DType::Q8_0, 0.1), (DType::Q4_0, 1.5), (DType::Q4_1, 1.0)]
+        {
             let row = encode(dtype, &w).unwrap();
             let got = k.dot_row(dtype, &row, &x, xs, xq);
             assert!((got - exact).abs() < tol, "{dtype:?}: {got} vs {exact}");

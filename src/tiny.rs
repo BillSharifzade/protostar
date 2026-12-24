@@ -197,10 +197,14 @@ pub fn build(o: &Options) -> Vec<u8> {
     let mut rng = Rng::new(o.seed);
     let kv = N_HEAD_KV * (N_EMBD / N_HEAD);
     let d = o.dtype;
-    let mut t = vec![tensor("token_embd.weight", &[N_EMBD, n_vocab], d, &mut rng, 0.1, 0.0)];
+    // `llama.cpp` does not quantise every tensor of a Q4_0 file to Q4_0: the embedding stays at
+    // 8 bits and the feed-forward output projections use Q4_1. Do the same, so that files made
+    // here have the mixed layout real ones have.
+    let (embd_type, down_type) = if d == DType::Q4_0 { (DType::Q8_0, DType::Q4_1) } else { (d, d) };
+    let mut t = vec![tensor("token_embd.weight", &[N_EMBD, n_vocab], embd_type, &mut rng, 0.1, 0.0)];
     t.push(tensor("output_norm.weight", &[N_EMBD], DType::F32, &mut rng, 0.05, 1.0));
     if o.separate_output {
-        t.push(tensor("output.weight", &[N_EMBD, n_vocab], d, &mut rng, 0.1, 0.0));
+        t.push(tensor("output.weight", &[N_EMBD, n_vocab], embd_type, &mut rng, 0.1, 0.0));
     }
     for i in 0..N_LAYER {
         let p = |n: &str| format!("blk.{i}.{n}.weight");
@@ -212,7 +216,7 @@ pub fn build(o: &Options) -> Vec<u8> {
         t.push(tensor(&p("ffn_norm"), &[N_EMBD], DType::F32, &mut rng, 0.05, 1.0));
         t.push(tensor(&p("ffn_gate"), &[N_EMBD, N_FF], d, &mut rng, 0.1, 0.0));
         t.push(tensor(&p("ffn_up"), &[N_EMBD, N_FF], d, &mut rng, 0.1, 0.0));
-        t.push(tensor(&p("ffn_down"), &[N_FF, N_EMBD], d, &mut rng, 0.1, 0.0));
+        t.push(tensor(&p("ffn_down"), &[N_FF, N_EMBD], down_type, &mut rng, 0.1, 0.0));
     }
     writer::build(&meta, &t)
 }

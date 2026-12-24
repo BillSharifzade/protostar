@@ -82,6 +82,8 @@ pub enum DType {
     F16,
     /// 4-bit blocks of 32 with an f16 scale.
     Q4_0,
+    /// 4-bit blocks of 32 with an f16 scale and an f16 minimum.
+    Q4_1,
     /// 8-bit blocks of 32 with an f16 scale.
     Q8_0,
 }
@@ -92,6 +94,7 @@ impl DType {
             0 => Some(Self::F32),
             1 => Some(Self::F16),
             2 => Some(Self::Q4_0),
+            3 => Some(Self::Q4_1),
             8 => Some(Self::Q8_0),
             _ => None,
         }
@@ -103,6 +106,7 @@ impl DType {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
+            Self::Q4_1 => 3,
             Self::Q8_0 => 8,
         }
     }
@@ -111,7 +115,7 @@ impl DType {
     pub fn block_len(self) -> usize {
         match self {
             Self::F32 | Self::F16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q4_1 | Self::Q8_0 => 32,
         }
     }
 
@@ -121,6 +125,7 @@ impl DType {
             Self::F32 => 4,
             Self::F16 => 2,
             Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
             Self::Q8_0 => 34,
         }
     }
@@ -139,6 +144,7 @@ impl DType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q4_1 => "Q4_1",
             Self::Q8_0 => "Q8_0",
         }
     }
@@ -682,6 +688,7 @@ pub mod writer {
     use super::{Array, DType, Value};
 
     /// A tensor to write: `dims` in GGUF order and the raw bytes in `dtype`'s layout.
+    #[derive(Debug, Clone)]
     pub struct Tensor {
         /// Name.
         pub name: String,
