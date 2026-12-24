@@ -7,7 +7,7 @@
 # For every model in $MODELS and every thread count in $THREADS it runs `protostar bench` in its
 # own process (so peak memory is per run) and prints a Markdown table. With REFERENCE=1 and docker
 # available it also runs llama.cpp's llama-bench on the same files, in a container limited to the
-# same number of CPUs and 1 GB.
+# same number of CPUs and 1 GB. REFERENCE=only runs just the reference.
 #
 # Conditions recorded in the output: CPU, the CPUs this process may use, load average before and
 # after, and the commit. Timings on a shared machine are noisy; read the load average.
@@ -45,20 +45,22 @@ fi
 echo "kernels:   $("$bin" info "${files[0]}" | sed -n 's/^kernels  *//p')"
 echo
 
-for f in "${files[@]}"; do
-  for t in $threads; do
-    "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --tsv >>"$rows"
+if [[ "${REFERENCE:-0}" != "only" ]]; then
+  for f in "${files[@]}"; do
+    for t in $threads; do
+      "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --tsv >>"$rows"
+    done
   done
-done
 
-echo "protostar"
-echo
-echo "| model | weights | threads | prompt tok/s | generate tok/s | first token ms | peak RSS MiB |"
-echo "|---|---|--:|--:|--:|--:|--:|"
-sort -t$'\t' -k1,1 -k4,4n "$rows" |
-  awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7, $8}'
+  echo "protostar"
+  echo
+  echo "| model | weights | threads | prompt tok/s | generate tok/s | first token ms | peak RSS MiB |"
+  echo "|---|---|--:|--:|--:|--:|--:|"
+  sort -t$'\t' -k1,1 -k4,4n "$rows" |
+    awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7, $8}'
+fi
 
-if [[ "${REFERENCE:-0}" == "1" ]]; then
+if [[ "${REFERENCE:-0}" == "1" || "${REFERENCE:-0}" == "only" ]]; then
   echo
   echo "llama.cpp (llama-bench, $image)"
   echo
@@ -71,10 +73,13 @@ if [[ "${REFERENCE:-0}" == "1" ]]; then
         --entrypoint sh "$image" -c \
         "/app/llama-bench -m /models/$base -t $t -p $n_prompt -n $n_gen -r 3 -o csv -ngl 0 2>/dev/null; echo PEAK \$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0)")"
       echo "$out" | awk -F, -v m="$base" -v t="$t" '
-        /^"?build_commit/ { for (i = 1; i <= NF; i++) { gsub(/"/, "", $i); col[$i] = i } next }
-        /^PEAK/ { peak = $2 / 1048576; next }
-        col["test"] && NF > 5 { test = $col["test"]; gsub(/"/, "", test); v = $col["avg_ts"]; gsub(/"/, "", v)
-          if (test ~ /^pp/) pp = v; else if (test ~ /^tg/) tg = v }
+        /^PEAK/ { split($0, a, " "); peak = a[2] / 1048576; next }
+        { gsub(/"/, "") }
+        /^build_commit/ { for (i = 1; i <= NF; i++) col[$i] = i; next }
+        col["n_prompt"] && NF > 10 {
+          if ($col["n_prompt"] > 0 && $col["n_gen"] == 0) pp = $col["avg_ts"]
+          if ($col["n_gen"] > 0 && $col["n_prompt"] == 0) tg = $col["avg_ts"]
+        }
         END { printf "| %s | %s | %.1f | %.1f | %.0f |\n", m, t, pp, tg, peak }'
     done
   done

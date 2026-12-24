@@ -2,6 +2,9 @@
 # Downloads the models used in the README into ./models (or $1), checking each file against a
 # pinned SHA-256. Nothing is kept if a checksum does not match.
 #
+#   scripts/fetch-models.sh                    all six files, about 650 MB
+#   scripts/fetch-models.sh models Q8_0        only the files whose name contains Q8_0
+#
 # Licences, checked at the source on 2026-12-25:
 #   SmolLM2-135M-Instruct  Apache-2.0  https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
 #       GGUF conversions by bartowski, whose repository also declares apache-2.0.
@@ -11,6 +14,7 @@
 set -euo pipefail
 
 dir="${1:-models}"
+only="${2:-}"
 mkdir -p "$dir"
 
 SMOL=https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main
@@ -28,6 +32,7 @@ models=(
 
 for entry in "${models[@]}"; do
   read -r name url sha <<<"$entry"
+  [[ -z "$only" || "$name" == *"$only"* ]] || continue
   out="$dir/$name"
   if [[ -f "$out" ]] && echo "$sha  $out" | sha256sum --check --status; then
     echo "ok       $name"

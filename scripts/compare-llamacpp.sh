@@ -50,6 +50,7 @@ for file in "$models"/*.gguf; do
     curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1 && break
     sleep 1
   done
+  "$refcheck" kernels "$file" "${prompts[0]}" --steps 32 | tail -1 || status=1
   "$refcheck" tokens "$file" --server "http://127.0.0.1:$port" | tail -1 || status=1
   for p in "${prompts[@]}"; do
     "$refcheck" logits "$file" "$p" --steps 32 --server "http://127.0.0.1:$port" | tail -1 || status=1
