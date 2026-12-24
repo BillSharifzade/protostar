@@ -59,16 +59,20 @@ if [[ "${REFERENCE:-0}" == "1" || "${REFERENCE:-0}" == "only" ]]; then
   echo
   echo "llama.cpp (llama-bench, $image)"
   echo
-  echo "| model | threads | prompt tok/s | generate tok/s | peak container memory MiB |"
+  echo "| model | threads | prompt tok/s | generate tok/s | peak RSS MiB |"
   echo "|---|--:|--:|--:|--:|"
   for f in "${files[@]}"; do
     base="$(basename "$f")"
     for t in $threads; do
+      # llama-bench runs in the background so that its peak resident set (VmHWM, the figure
+      # `protostar bench` reports) can be read from /proc just before it exits.
       out="$(docker run --rm --memory=1g --cpus="$t" -v "$(cd "$(dirname "$f")" && pwd):/models:ro" \
         --entrypoint sh "$image" -c \
-        "/app/llama-bench -m /models/$base -t $t -p $n_prompt -n $n_gen -r 3 -o csv -ngl 0 2>/dev/null; echo PEAK \$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0)")"
+        "/app/llama-bench -m /models/$base -t $t -p $n_prompt -n $n_gen -r 3 -o csv -ngl 0 >/tmp/bench.csv 2>/dev/null & p=\$!; h=0; \
+         while kill -0 \$p 2>/dev/null; do v=\$(awk '/VmHWM/ {print \$2}' /proc/\$p/status 2>/dev/null); [ -n \"\$v\" ] && h=\$v; sleep 0.05; done; \
+         cat /tmp/bench.csv; echo PEAK_KB \$h")"
       echo "$out" | awk -F, -v m="$base" -v t="$t" '
-        /^PEAK/ { split($0, a, " "); peak = a[2] / 1048576; next }
+        /^PEAK_KB/ { split($0, a, " "); peak = a[2] / 1024; next }
         { gsub(/"/, "") }
         /^build_commit/ { for (i = 1; i <= NF; i++) col[$i] = i; next }
         col["n_prompt"] && NF > 10 {
