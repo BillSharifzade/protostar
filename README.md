@@ -115,7 +115,7 @@ What I take from this, and no more:
 
 * **No dependencies for the maths.** The only runtime dependencies are `memmap2` and `unicode-general-category`. Kernels, threads, tokenizers and sampling are in the repository, so everything a token passes through can be read.
 * **Weights stay in the file.** Loading maps the file and checks it; nothing is copied or converted, so resident memory stays close to the file size and the pages are shared with the page cache.
-* **Results do not depend on the thread count.** Each output value is computed by one thread in a fixed order. Seeds reproduce text on a laptop and on a server.
+* **Results do not depend on the thread count.** Each output value is computed by one thread in a fixed order. A seed gives the same text at any thread count. I have not checked other machines or C libraries, whose `exp` and `sin` may round differently.
 * **`unsafe` in three small modules.** `mmap.rs`, `pool.rs` and `kernels/avx2.rs`; each block has a `SAFETY:` comment and the unsafe kernels are tested against the safe ones with property tests.
 * **The scalar kernels are the specification.** The AVX2 kernels must agree with them within `2·n·ε·Σ|terms|`; the integer part of a quantised dot product is exact on both sides.
 * **Errors, not panics, for anything that comes from a file or the command line.** `unwrap`, `expect`, `panic` and slice indexing in the parser are denied by lint outside tests.
