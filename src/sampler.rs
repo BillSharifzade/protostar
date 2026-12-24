@@ -250,10 +250,10 @@ mod tests {
 
     #[test]
     fn rng_is_reproducible_and_spread() {
-        let (mut a, mut b) = (Rng::new(7), Rng::new(7));
+        let (mut a, mut b) = (super::Rng::new(7), super::Rng::new(7));
         let xs: Vec<u64> = (0..100).map(|_| a.next_u64()).collect();
         assert!(xs.iter().zip((0..100).map(|_| b.next_u64())).all(|(x, y)| *x == y));
-        let mut c = Rng::new(8);
+        let mut c = super::Rng::new(8);
         assert_ne!(xs[0], c.next_u64());
         let mean: f32 = (0..10_000).map(|_| a.uniform()).sum::<f32>() / 10_000.0;
         assert!((mean - 0.5).abs() < 0.02, "{mean}");

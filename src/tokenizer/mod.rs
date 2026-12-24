@@ -315,11 +315,20 @@ impl Tokenizer {
         }
     }
 
-    /// Decodes a whole sequence. Invalid UTF-8 becomes U+FFFD.
+    /// Decodes a whole sequence. Invalid UTF-8 becomes U+FFFD. For SentencePiece vocabularies
+    /// the space that encoding adds in front of the text is removed again.
     pub fn decode(&self, ids: &[TokenId], special: bool) -> String {
         let mut bytes = Vec::new();
+        let mut strip = self.kind == Kind::Spm && self.add_space_prefix;
         for &id in ids {
-            bytes.extend(self.piece(id, special));
+            let mut piece = self.piece(id, special);
+            if strip && !piece.is_empty() && self.token_type(id) == Some(TokenType::Normal) {
+                strip = false;
+                if piece.first() == Some(&b' ') {
+                    piece.remove(0);
+                }
+            }
+            bytes.extend(piece);
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }

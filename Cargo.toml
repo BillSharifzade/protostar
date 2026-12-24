@@ -43,6 +43,7 @@ unimplemented = "deny"
 print_stdout = "allow"
 
 [profile.dev]
+opt-level = 2
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
@@ -54,7 +55,7 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 debug = false
 strip = true
