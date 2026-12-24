@@ -430,11 +430,11 @@ impl Tokenizer {
         let mut key = String::new();
         for word in pre.split(text) {
             let mapped: String = word.bytes().map(|b| self.byte_to_char[usize::from(b)]).collect();
-            if pre.ignore_merges() {
-                if let Some(&id) = self.index.get(&mapped) {
-                    out.push(id);
-                    continue;
-                }
+            if pre.ignore_merges()
+                && let Some(&id) = self.index.get(&mapped)
+            {
+                out.push(id);
+                continue;
             }
             let mut syms = chain(&mapped);
             // Lowest rank first, leftmost among equals.

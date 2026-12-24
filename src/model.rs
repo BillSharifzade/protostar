@@ -648,13 +648,12 @@ fn add(x: &mut [f32], y: &[f32]) {
 /// Dimensions beyond `2 * inv_freq.len()` are left alone.
 fn rope(x: &mut [f32], head_dim: usize, inv_freq: &[f32], pos: f32) {
     for head in x.chunks_exact_mut(head_dim) {
-        for (pair, &f) in head.chunks_exact_mut(2).zip(inv_freq) {
+        for (pair, &f) in head.as_chunks_mut::<2>().0.iter_mut().zip(inv_freq) {
             let (sin, cos) = (pos * f).sin_cos();
-            if let [a, b] = pair {
-                let (x0, x1) = (*a, *b);
-                *a = x0 * cos - x1 * sin;
-                *b = x0 * sin + x1 * cos;
-            }
+            let [a, b] = pair;
+            let (x0, x1) = (*a, *b);
+            *a = x0 * cos - x1 * sin;
+            *b = x0 * sin + x1 * cos;
         }
     }
 }

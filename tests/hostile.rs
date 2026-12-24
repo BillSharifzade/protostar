@@ -110,11 +110,13 @@ fn deeply_nested_arrays_are_rejected() {
     assert!(matches!(Gguf::from_vec(f), Err(GgufError::Invalid(_))));
 }
 
+type Metadata = Vec<(String, Value)>;
+
 #[test]
 fn models_with_wrong_shapes_or_missing_pieces_are_errors() {
-    let base = |mutate: &dyn Fn(&mut Vec<(String, Value)>)| {
+    let base = |mutate: &dyn Fn(&mut Metadata)| {
         let g = Gguf::from_vec(tiny(DType::F32, Vocab::Bpe)).unwrap();
-        let mut meta: Vec<(String, Value)> = g.metadata().to_vec();
+        let mut meta: Metadata = g.metadata().to_vec();
         mutate(&mut meta);
         let tensors: Vec<writer::Tensor> = g
             .tensors()

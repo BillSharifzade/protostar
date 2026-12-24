@@ -96,7 +96,7 @@ impl Q8Batch {
     pub fn quantize(&mut self, x: &[f32], cols: usize) {
         self.scales.clear();
         self.qs.clear();
-        if cols == 0 || cols % QK != 0 || x.len() % cols != 0 {
+        if cols == 0 || !cols.is_multiple_of(QK) || !x.len().is_multiple_of(cols) {
             self.cols = 0;
             self.rows = 0;
             return;
@@ -104,7 +104,7 @@ impl Q8Batch {
         self.cols = cols;
         self.rows = x.len() / cols;
         self.qs.reserve(x.len());
-        for block in x.chunks_exact(QK) {
+        for block in x.as_chunks::<QK>().0 {
             let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let d = amax / 127.0;
             // As in the AVX2 path of ggml: scale by 127 / amax and round half to even. The reference
@@ -130,7 +130,7 @@ impl Q8Batch {
 /// Encodes `x` (a multiple of 32 long) into Q8_0 blocks.
 pub fn encode_q8_0(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(x.len() / QK * 34);
-    for block in x.chunks_exact(QK) {
+    for block in x.as_chunks::<QK>().0 {
         let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let d = amax / 127.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
@@ -143,7 +143,7 @@ pub fn encode_q8_0(x: &[f32]) -> Vec<u8> {
 /// Encodes `x` (a multiple of 32 long) into Q4_0 blocks.
 pub fn encode_q4_0(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(x.len() / QK * 18);
-    for block in x.chunks_exact(QK) {
+    for block in x.as_chunks::<QK>().0 {
         let mut amax = 0.0f32;
         let mut max = 0.0f32;
         for &v in block {
@@ -168,7 +168,7 @@ pub fn encode_q4_0(x: &[f32]) -> Vec<u8> {
 /// Encodes `x` (a multiple of 32 long) into Q4_1 blocks.
 pub fn encode_q4_1(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(x.len() / QK * 20);
-    for block in x.chunks_exact(QK) {
+    for block in x.as_chunks::<QK>().0 {
         let min = block.iter().copied().fold(f32::MAX, f32::min);
         let max = block.iter().copied().fold(f32::MIN, f32::max);
         let d = (max - min) / 15.0;
@@ -187,7 +187,7 @@ pub fn encode_q4_1(x: &[f32]) -> Vec<u8> {
 
 /// Encodes `x` as `dtype`. Fails if `x.len()` is not a whole number of blocks.
 pub fn encode(dtype: DType, x: &[f32]) -> Option<Vec<u8>> {
-    if x.len() % dtype.block_len() != 0 {
+    if !x.len().is_multiple_of(dtype.block_len()) {
         return None;
     }
     Some(match dtype {
@@ -203,17 +203,17 @@ pub fn encode(dtype: DType, x: &[f32]) -> Option<Vec<u8>> {
 pub fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) {
     match dtype {
         DType::F32 => {
-            for (o, c) in out.iter_mut().zip(row.chunks_exact(4)) {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
                 *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
         DType::F16 => {
-            for (o, c) in out.iter_mut().zip(row.chunks_exact(2)) {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0.iter()) {
                 *o = f16_to_f32(le_u16(c));
             }
         }
         DType::Q8_0 => {
-            for (o, b) in out.chunks_exact_mut(QK).zip(row.chunks_exact(34)) {
+            for (o, b) in out.as_chunks_mut::<QK>().0.iter_mut().zip(row.as_chunks::<34>().0) {
                 let d = f16_to_f32(le_u16(b));
                 for (o, &q) in o.iter_mut().zip(b.iter().skip(2)) {
                     *o = f32::from(q as i8) * d;
@@ -221,7 +221,7 @@ pub fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) {
             }
         }
         DType::Q4_1 => {
-            for (o, b) in out.chunks_exact_mut(QK).zip(row.chunks_exact(20)) {
+            for (o, b) in out.as_chunks_mut::<QK>().0.iter_mut().zip(row.as_chunks::<20>().0) {
                 let d = f16_to_f32(le_u16(b));
                 let m = f16_to_f32(le_u16(b.get(2..).unwrap_or(&[])));
                 let (lo, hi) = o.split_at_mut(QK / 2);
@@ -232,7 +232,7 @@ pub fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) {
             }
         }
         DType::Q4_0 => {
-            for (o, b) in out.chunks_exact_mut(QK).zip(row.chunks_exact(18)) {
+            for (o, b) in out.as_chunks_mut::<QK>().0.iter_mut().zip(row.as_chunks::<18>().0) {
                 let d = f16_to_f32(le_u16(b));
                 let (lo, hi) = o.split_at_mut(QK / 2);
                 for ((l, h), &q) in lo.iter_mut().zip(hi.iter_mut()).zip(b.iter().skip(2)) {

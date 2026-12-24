@@ -74,18 +74,16 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (a.get(..n).unwrap_or(&[]), b.get(..n).unwrap_or(&[]));
     let mut acc = [_mm256_setzero_ps(); 4];
-    let (ca, cb) = (a.chunks_exact(32), b.chunks_exact(32));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<32>(), b.as_chunks::<32>());
+    for (x, y) in ca.iter().zip(cb) {
         for (k, acc) in acc.iter_mut().enumerate() {
             // SAFETY: `x` and `y` hold 32 floats, so the 8 floats at offset `8 * k` exist.
             let (p, q) = unsafe { (_mm256_loadu_ps(x.as_ptr().add(8 * k)), _mm256_loadu_ps(y.as_ptr().add(8 * k))) };
             *acc = _mm256_fmadd_ps(p, q, *acc);
         }
     }
-    let (ca, cb) = (ra.chunks_exact(8), rb.chunks_exact(8));
-    let (ta, tb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ta), (cb, tb)) = (ra.as_chunks::<8>(), rb.as_chunks::<8>());
+    for (x, y) in ca.iter().zip(cb) {
         // SAFETY: the chunks hold exactly 8 floats.
         let (p, q) = unsafe { (_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr())) };
         acc[0] = _mm256_fmadd_ps(p, q, acc[0]);
@@ -99,9 +97,8 @@ fn dot_f32w(w: &[u8], x: &[f32]) -> f32 {
     let n = (w.len() / 4).min(x.len());
     let (w, x) = (w.get(..n * 4).unwrap_or(&[]), x.get(..n).unwrap_or(&[]));
     let mut acc = [_mm256_setzero_ps(); 4];
-    let (cw, cx) = (w.chunks_exact(128), x.chunks_exact(32));
-    let (rw, rx) = (cw.remainder(), cx.remainder());
-    for (wb, xb) in cw.zip(cx) {
+    let ((cw, rw), (cx, rx)) = (w.as_chunks::<128>(), x.as_chunks::<32>());
+    for (wb, xb) in cw.iter().zip(cx) {
         for (k, acc) in acc.iter_mut().enumerate() {
             // SAFETY: `wb` holds 32 floats (128 bytes) and `xb` 32 floats; offset `k` selects
             // 8 of each.
@@ -111,7 +108,7 @@ fn dot_f32w(w: &[u8], x: &[f32]) -> f32 {
         }
     }
     let mut tail = 0.0f32;
-    for (c, v) in rw.chunks_exact(4).zip(rx) {
+    for (c, v) in rw.as_chunks::<4>().0.iter().zip(rx) {
         tail += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * v;
     }
     hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]))) + tail
@@ -122,9 +119,8 @@ fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
     let n = (w.len() / 2).min(x.len());
     let (w, x) = (w.get(..n * 2).unwrap_or(&[]), x.get(..n).unwrap_or(&[]));
     let mut acc = [_mm256_setzero_ps(); 2];
-    let (cw, cx) = (w.chunks_exact(32), x.chunks_exact(16));
-    let (rw, rx) = (cw.remainder(), cx.remainder());
-    for (wb, xb) in cw.zip(cx) {
+    let ((cw, rw), (cx, rx)) = (w.as_chunks::<32>(), x.as_chunks::<16>());
+    for (wb, xb) in cw.iter().zip(cx) {
         for (k, acc) in acc.iter_mut().enumerate() {
             // SAFETY: `wb` holds 16 halves (32 bytes) and `xb` 16 floats; offset `k` selects
             // 8 halves (16 bytes) and 8 floats inside them.
@@ -134,7 +130,7 @@ fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
         }
     }
     let mut tail = 0.0f32;
-    for (h, v) in rw.chunks_exact(2).zip(rx) {
+    for (h, v) in rw.as_chunks::<2>().0.iter().zip(rx) {
         tail += crate::quant::f16_to_f32(crate::quant::le_u16(h)) * v;
     }
     hsum(_mm256_add_ps(acc[0], acc[1])) + tail
@@ -154,7 +150,7 @@ fn dot_i8x32(w: __m256i, x: __m256i) -> __m256i {
 #[target_feature(enable = "avx2,fma,f16c")]
 fn dot_q8_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut acc = _mm256_setzero_ps();
-    for ((wb, &dx), xb) in w.chunks_exact(34).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<34>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
         // SAFETY: `wb` has 34 bytes: the 32 quants start at offset 2. `xb` has 32 values.
         let (wq, xv) =
@@ -170,7 +166,7 @@ fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut acc = _mm256_setzero_ps();
     let mask = _mm_set1_epi8(0x0f);
     let eight = _mm256_set1_epi8(8);
-    for ((wb, &dx), xb) in w.chunks_exact(18).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<18>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
         // SAFETY: `wb` has 18 bytes: 16 nibble bytes start at offset 2. `xb` has 32 values.
         let (raw, xv) = unsafe { (_mm_loadu_si128(wb.as_ptr().add(2).cast()), _mm256_loadu_si256(xb.as_ptr().cast())) };
@@ -190,7 +186,7 @@ fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mask = _mm_set1_epi8(0x0f);
     let ones8 = _mm256_set1_epi8(1);
     let ones16 = _mm256_set1_epi16(1);
-    for ((wb, &dx), xb) in w.chunks_exact(20).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<20>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
         let mw = crate::quant::f16_to_f32(crate::quant::le_u16(wb.get(2..).unwrap_or(&[])));
         // SAFETY: `wb` has 20 bytes: 16 nibble bytes start at offset 4. `xb` has 32 values.
@@ -211,19 +207,16 @@ fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
 fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
     let n = x.len().min(y.len());
     let va = _mm256_set1_ps(a);
-    let (cx, cy) = (x.get(..n).unwrap_or(&[]).chunks_exact(8), y.get_mut(..n).unwrap_or(&mut []).chunks_exact_mut(8));
-    let tail = cx.remainder().len();
-    let mut tx: [f32; 8] = [0.0; 8];
-    tx.iter_mut().zip(cx.remainder()).for_each(|(t, v)| *t = *v);
-    let mut cy = cy;
-    for (px, py) in cx.zip(&mut cy) {
+    let (cx, rx) = x.get(..n).unwrap_or(&[]).as_chunks::<8>();
+    let (cy, ry) = y.get_mut(..n).unwrap_or(&mut []).as_chunks_mut::<8>();
+    for (px, py) in cx.iter().zip(cy) {
         // SAFETY: both chunks hold exactly 8 floats.
         unsafe {
             let r = _mm256_fmadd_ps(va, _mm256_loadu_ps(px.as_ptr()), _mm256_loadu_ps(py.as_ptr()));
             _mm256_storeu_ps(py.as_mut_ptr(), r);
         }
     }
-    for (py, v) in cy.into_remainder().iter_mut().zip(tx.iter()).take(tail) {
+    for (py, v) in ry.iter_mut().zip(rx) {
         *py += a * v;
     }
 }

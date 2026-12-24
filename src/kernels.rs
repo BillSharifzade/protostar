@@ -117,9 +117,9 @@ impl Kernels {
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     // Eight independent partial sums, combined at the end, so the compiler can vectorise.
     let mut acc = [0.0f32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..8 {
             acc[i] += x[i] * y[i];
         }
@@ -129,14 +129,9 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 pub(crate) fn dot_f32w(w: &[u8], x: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
-    let (cw, cx) = (w.chunks_exact(32), x.chunks_exact(8));
-    let tail: f32 = cw
-        .remainder()
-        .chunks_exact(4)
-        .zip(cx.remainder())
-        .map(|(c, x)| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * x)
-        .sum();
-    for (wc, xc) in cw.zip(cx) {
+    let ((cw, rw), (cx, rx)) = (w.as_chunks::<32>(), x.as_chunks::<8>());
+    let tail: f32 = rw.as_chunks::<4>().0.iter().zip(rx).map(|(c, x)| f32::from_le_bytes(*c) * x).sum();
+    for (wc, xc) in cw.iter().zip(cx) {
         for i in 0..8 {
             acc[i] += f32::from_le_bytes([wc[4 * i], wc[4 * i + 1], wc[4 * i + 2], wc[4 * i + 3]]) * xc[i];
         }
@@ -145,12 +140,12 @@ pub(crate) fn dot_f32w(w: &[u8], x: &[f32]) -> f32 {
 }
 
 pub(crate) fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
-    w.chunks_exact(2).zip(x).map(|(h, x)| f16_to_f32(le_u16(h)) * x).sum()
+    w.as_chunks::<2>().0.iter().zip(x).map(|(h, x)| f16_to_f32(le_u16(h)) * x).sum()
 }
 
 pub(crate) fn dot_q8_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut sum = 0.0f32;
-    for ((wb, &dx), xb) in w.chunks_exact(34).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<34>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = f16_to_f32(le_u16(wb));
         let isum: i32 = wb.iter().skip(2).zip(xb).map(|(&a, &b)| i32::from(a as i8) * i32::from(b)).sum();
         sum += dw * dx * isum as f32;
@@ -160,7 +155,7 @@ pub(crate) fn dot_q8_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
 
 pub(crate) fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut sum = 0.0f32;
-    for ((wb, &dx), xb) in w.chunks_exact(18).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<18>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = f16_to_f32(le_u16(wb));
         let (lo, hi) = xb.split_at(QK / 2);
         let mut isum = 0i32;
@@ -174,7 +169,7 @@ pub(crate) fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
 
 pub(crate) fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut sum = 0.0f32;
-    for ((wb, &dx), xb) in w.chunks_exact(20).zip(xs).zip(xq.chunks_exact(QK)) {
+    for ((wb, &dx), xb) in w.as_chunks::<20>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
         let dw = f16_to_f32(le_u16(wb));
         let mw = f16_to_f32(le_u16(wb.get(2..).unwrap_or(&[])));
         let (lo, hi) = xb.split_at(QK / 2);

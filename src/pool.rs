@@ -287,6 +287,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic)] // The panic is the point of the test.
     fn a_panicking_job_is_reported_and_the_pool_survives() {
         let pool = Pool::new(4);
         let r = catch_unwind(AssertUnwindSafe(|| {

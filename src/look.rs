@@ -153,12 +153,7 @@ pub fn terminal_row(r: &Row, style: Style) -> String {
         fit(&bar(r.chosen.p, 16), 16),
     );
     s.push_str("  ");
-    let mut shown = 0;
-    for c in r.top.iter().filter(|c| c.token != r.chosen.token) {
-        if shown == 4 {
-            break;
-        }
-        shown += 1;
+    for c in r.top.iter().filter(|c| c.token != r.chosen.token).take(4) {
         if c.cut {
             let _ = write!(s, "{faint}\u{d7}{} {}{rst}  ", c.text, pct(c.p));
         } else {
