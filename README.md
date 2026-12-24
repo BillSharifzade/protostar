@@ -8,11 +8,11 @@ A CPU inference engine for Llama-family models in GGUF files, in about 5,200 lin
 
 ## Try it in a minute
 
-You need Rust 1.90 or newer. The model download is about 650 MB for all six files; `scripts/fetch-models.sh models Q8_0` fetches two of them (about 170 MB).
+You need Rust 1.90 or newer. The model download is about 650 MB for all six files; `scripts/fetch-models.sh models SmolLM2-135M-Instruct-Q8_0` fetches the one used below (145 MB).
 
 ```sh
 cargo build --release
-scripts/fetch-models.sh models Q8_0          # checks each file against a pinned SHA-256
+scripts/fetch-models.sh models SmolLM2-135M-Instruct-Q8_0   # checks the file against a pinned SHA-256
 
 target/release/protostar run  models/SmolLM2-135M-Instruct-Q8_0.gguf "Why is the sky blue?" --chat
 target/release/protostar look models/SmolLM2-135M-Instruct-Q8_0.gguf "Why is the sky blue?" --chat \
@@ -77,7 +77,39 @@ Top-1 agreement on the quantised files is 95–97%; the disagreements are cases 
 
 ## Speed and memory
 
-@@BENCH@@
+Measured on 2026-12-25 with:
+
+```sh
+PROMPT=64 GEN=32 THREADS="1 4" REPS=3 REFERENCE=1 scripts/bench.sh
+```
+
+Conditions, which matter a great deal here:
+
+* CPU: Intel Core i7-13620H laptop. The run was limited to six hardware threads (one performance core with both its threads, and four efficiency cores), with AVX2 kernels.
+* **The machine was not idle.** Other programs kept all 16 hardware threads busy for the whole run; the load average was 26 before and 29 after. Every figure is the best of three runs, because other work can only slow a run down, but the speeds below are still noisy. An earlier run of the same cells (median of three instead of best, load average 21–25) gave protostar figures more than twice as low in places, for example 12 instead of 28 prompt tokens/s on SmolLM2 Q8_0 at one thread. More threads often made generation slower in both programs.
+* Prompt of 64 tokens, then 32 generated tokens, greedy. Peak RSS is the process's high-water mark (`VmHWM`), which includes the pages of the memory-mapped file that were read. The llama.cpp column is `llama-bench` from build 13681, in a container limited to the same number of CPUs, with its default f16 KV cache and batch sizes.
+
+| file | weights | threads | prompt tok/s: protostar / llama.cpp | generate tok/s: protostar / llama.cpp | first token ms (protostar) | peak RSS MiB: protostar / llama.cpp |
+|---|---|--:|--:|--:|--:|--:|
+| SmolLM2-135M-Instruct-f16 | F16 | 1 | 35.0 / 124.6 | 23.6 / 36.0 | 110.8 | 285 / 301 |
+| SmolLM2-135M-Instruct-f16 | F16 | 4 | 47.7 / 463.7 | 10.4 / 60.4 | 106.6 | 285 / 301 |
+| SmolLM2-135M-Instruct-Q8_0 | Q8_0 | 1 | 28.4 / 83.5 | 18.6 / 19.5 | 140.4 | 165 / 181 |
+| SmolLM2-135M-Instruct-Q8_0 | Q8_0 | 4 | 36.5 / 85.3 | 12.2 / 16.9 | 216.7 | 165 / 181 |
+| SmolLM2-135M-Instruct-Q4_0 | Q4_0 | 1 | 25.3 / 100.8 | 20.2 / 29.8 | 169.0 | 114 / 185 |
+| SmolLM2-135M-Instruct-Q4_0 | Q4_0 | 4 | 34.1 / 115.1 | 12.5 / 28.9 | 251.5 | 114 / 188 |
+| stories15M | F32 | 1 | 650.7 / 396.8 | 129.9 / 63.5 | 11.8 | 77 / 121 |
+| stories15M | F32 | 4 | 390.1 / 941.2 | 65.6 / 38.5 | 21.6 | 77 / 117 |
+| stories15M-q8_0 | Q8_0 | 1 | 450.8 / 707.9 | 172.8 / 97.0 | 13.7 | 33 / 49 |
+| stories15M-q8_0 | Q8_0 | 4 | 240.7 / 1175.9 | 108.0 / 69.7 | 28.4 | 33 / 49 |
+| stories15M-q4_0 | Q4_0 | 1 | 413.3 / 4444.4 | 198.3 / 628.1 | 14.4 | 30 / 45 |
+| stories15M-q4_0 | Q4_0 | 4 | 279.8 / 5758.4 | 118.3 / 158.6 | 29.5 | 30 / 47 |
+
+What I take from this, and no more:
+
+* **Memory** does not depend on load, so it is the figure to trust. protostar's peak resident memory is close to the file size plus a few MiB, and 5–40% below llama.cpp's on these files.
+* **Speed**: llama.cpp was faster in most cells, often by a clear factor on prompt processing. The load on this machine is too high to say by how much. protostar's kernels are the AVX2 integer and float dot products and nothing more; I have not tuned them further.
+* The 4-thread rows are mostly slower than the 1-thread rows. With the CPUs oversubscribed, a thread that is waiting for a descheduled one wastes its time slice. I did not measure the thread scaling on an idle machine.
+* `protostar --kernels scalar` is slower than AVX2; I did not measure by how much.
 
 ## Design decisions
 

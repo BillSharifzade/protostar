@@ -13,7 +13,8 @@
 # after, and the commit. Timings on a shared machine are noisy; read the load average.
 #
 # Variables: MODELS (default models), PATTERN (file name glob, default *), THREADS (default "1 2 4"),
-# PROMPT (default 128), GEN (default 64), REPS (default 3), REFERENCE (default 0), LLAMA_IMAGE.
+# PROMPT (default 128), GEN (default 64), REPS (default 3), REFERENCE (default 0), LLAMA_IMAGE,
+# BIN (a protostar binary to use instead of building one).
 #
 # Each cell is the best of REPS runs, because other work on the machine only ever slows a run
 # down. For llama.cpp that means REPS separate one-run invocations of llama-bench.
@@ -27,8 +28,10 @@ n_gen="${GEN:-64}"
 reps="${REPS:-3}"
 image="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full}"
 
-cargo build --release --quiet
-bin=target/release/protostar
+bin="${BIN:-target/release/protostar}"
+if [[ -z "${BIN:-}" ]]; then
+  cargo build --release --quiet
+fi
 
 cpu="$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)"
 echo "machine:   $cpu"
