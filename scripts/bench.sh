@@ -12,8 +12,8 @@
 # Conditions recorded in the output: CPU, the CPUs this process may use, load average before and
 # after, and the commit. Timings on a shared machine are noisy; read the load average.
 #
-# Variables: MODELS (default models), THREADS (default "1 2 4"), PROMPT (default 128),
-# GEN (default 64), REFERENCE (default 0), LLAMA_IMAGE.
+# Variables: MODELS (default models), PATTERN (file name glob, default *), THREADS (default "1 2 4"),
+# PROMPT (default 128), GEN (default 64), REFERENCE (default 0), LLAMA_IMAGE.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,11 +32,8 @@ echo "allowed:   $(nproc) CPUs ($(grep Cpus_allowed_list /proc/self/status | cut
 echo "load:      $(cut -d' ' -f1-3 /proc/loadavg) before"
 echo "command:   $0 (prompt $n_prompt tokens, generate $n_gen tokens, median of 3 runs per cell)"
 
-rows="$(mktemp)"
-trap 'rm -f "$rows"' EXIT
-
 shopt -s nullglob
-files=("$models"/*.gguf)
+files=("$models"/${PATTERN:-*}.gguf)
 if ((${#files[@]} == 0)); then
   echo "no models in $models; run scripts/fetch-models.sh" >&2
   exit 1
@@ -46,18 +43,16 @@ echo "kernels:   $("$bin" info "${files[0]}" | sed -n 's/^kernels  *//p')"
 echo
 
 if [[ "${REFERENCE:-0}" != "only" ]]; then
-  for f in "${files[@]}"; do
-    for t in $threads; do
-      "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --tsv >>"$rows"
-    done
-  done
-
   echo "protostar"
   echo
   echo "| model | weights | threads | prompt tok/s | generate tok/s | first token ms | peak RSS MiB |"
   echo "|---|---|--:|--:|--:|--:|--:|"
-  sort -t$'\t' -k1,1 -k4,4n "$rows" |
-    awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7, $8}'
+  for f in "${files[@]}"; do
+    for t in $threads; do
+      "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --tsv |
+        awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7, $8}'
+    done
+  done
 fi
 
 if [[ "${REFERENCE:-0}" == "1" || "${REFERENCE:-0}" == "only" ]]; then

@@ -196,3 +196,21 @@ proptest! {
         load_and_run(bytes);
     }
 }
+
+/// A K-quant tensor (ggml type 12, Q4_K) is refused with a message that names the type.
+#[test]
+fn unsupported_tensor_types_are_refused_with_a_message() {
+    let mut file = tiny(DType::F32, Vocab::Bpe);
+    let name = b"output_norm.weight";
+    let at = file.windows(name.len()).position(|w| w == name).expect("tensor name in the file");
+    // After the name: n_dims (u32), the dimensions (u64 each), then the type (u32).
+    let dims_at = at + name.len();
+    let n_dims = u32::from_le_bytes(file[dims_at..dims_at + 4].try_into().unwrap()) as usize;
+    let type_at = dims_at + 4 + 8 * n_dims;
+    file[type_at..type_at + 4].copy_from_slice(&12u32.to_le_bytes());
+    let err = match Gguf::from_vec(file) {
+        Err(e) => e.to_string(),
+        Ok(g) => Model::from_gguf(&g).err().expect("an unsupported type is an error").to_string(),
+    };
+    assert!(err.contains("ggml type 12"), "{err}");
+}

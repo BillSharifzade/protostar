@@ -48,14 +48,12 @@ fn tokens(model: &Model, model_path: &str, server: &str, golden: Option<String>)
             json!({"content": text, "add_special": true, "parse_special": true}),
         )["tokens"]);
         let ours = model.tokenizer.encode(text, true, true);
-        let round = model.tokenizer.decode(&ours, true);
         let ok = ours == theirs;
         bad += usize::from(!ok);
         println!("{} {:?}", if ok { "same  " } else { "DIFFER" }, text.chars().take(50).collect::<String>());
         if !ok {
             println!("   ours   {ours:?}\n   theirs {theirs:?}");
         }
-        let _ = round;
         cases.push(json!({"text": text, "ids": theirs}));
     }
     println!("{} of {} texts tokenise identically", texts.len() - bad, texts.len());
@@ -157,7 +155,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let server = flag(&args, "--server").unwrap_or_else(|| "http://127.0.0.1:41200".into());
     let (Some(mode), Some(path)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: refcheck tokens|logits MODEL [PROMPT] [--server URL]");
+        eprintln!("usage: refcheck tokens|logits|kernels MODEL [PROMPT] [--steps N] [--server URL]");
         std::process::exit(2);
     };
     let model = Model::open(Path::new(path)).expect("model");
