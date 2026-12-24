@@ -175,7 +175,7 @@ pub fn terminal_header(style: Style) -> String {
         fit("chosen", 14),
         "p",
         fit("", 16),
-        "also considered (\u{d7} = cut by the sampler)"
+        "also considered (\u{d7} = cut by the sampler, \u{b7} = leading space)"
     )
 }
 
@@ -241,7 +241,7 @@ pub fn svg(rows: &[Row], pieces: &[(String, f32)], meta: &Meta) -> String {
     const W: f32 = 1040.0;
     let (bg, ink, dim, rule) = ("#0e0e0e", "#e6e4df", "#7a7872", "#2a2a28");
     let acc = format!("#{:02x}{:02x}{:02x}", ACCENT.0, ACCENT.1, ACCENT.2);
-    let head_h = 150.0;
+    let head_h = 196.0;
     let body_h = rows.len() as f32 * LH;
     let text_lines = wrap(pieces, 112);
     let foot_h = 80.0 + text_lines.len() as f32 * 22.0;
@@ -267,6 +267,11 @@ pub fn svg(rows: &[Row], pieces: &[(String, f32)], meta: &Meta) -> String {
         esc(&meta.engine)
     );
     let _ = writeln!(o, "<text x=\"40\" y=\"104\" class=\"d\">{}</text>", esc(&meta.sampler));
+    let _ = writeln!(
+        o,
+        "<text x=\"{}\" y=\"104\" class=\"d\" text-anchor=\"end\">\u{b7} marks a leading space</text>",
+        W - 40.0
+    );
     let prompt: String = meta.prompt.chars().take(100).collect();
     let _ = writeln!(
         o,
@@ -283,7 +288,7 @@ pub fn svg(rows: &[Row], pieces: &[(String, f32)], meta: &Meta) -> String {
     );
     let _ = writeln!(
         o,
-        "<text class=\"d t\" x=\"40\" y=\"{y}\">STEP</text><text class=\"d t\" x=\"96\" y=\"{y}\">CHOSEN</text><text class=\"d t\" x=\"290\" y=\"{y}\">P</text>\
+        "<text class=\"d t\" x=\"40\" y=\"{y}\">STEP</text><text class=\"d t\" x=\"96\" y=\"{y}\">CHOSEN</text><text class=\"d t\" x=\"232\" y=\"{y}\">P</text>\
          <text class=\"d t\" x=\"520\" y=\"{y}\">ALSO CONSIDERED  (struck through = cut by the sampler)</text>",
         y = y0 - 24.0
     );
@@ -303,10 +308,10 @@ pub fn svg(rows: &[Row], pieces: &[(String, f32)], meta: &Meta) -> String {
             "<text class=\"a\" x=\"96\" y=\"{y}\" xml:space=\"preserve\">{}</text>",
             esc(&cut_chars(&r.chosen.text, 14))
         );
-        let _ = writeln!(o, "<text x=\"230\" y=\"{y}\" text-anchor=\"end\">{}</text>", pct(r.chosen.p));
+        let _ = writeln!(o, "<text x=\"262\" y=\"{y}\" text-anchor=\"end\">{}</text>", pct(r.chosen.p));
         let bw = 150.0 * r.chosen.p.clamp(0.0, 1.0);
-        let _ = writeln!(o, "<rect x=\"290\" y=\"{}\" width=\"{bw:.1}\" height=\"10\" fill=\"{acc}\"/>", y - 10.0);
-        let _ = writeln!(o, "<rect x=\"290\" y=\"{}\" width=\"150\" height=\"1\" fill=\"{rule}\"/>", y + 1.0);
+        let _ = writeln!(o, "<rect x=\"282\" y=\"{}\" width=\"{bw:.1}\" height=\"10\" fill=\"{acc}\"/>", y - 10.0);
+        let _ = writeln!(o, "<rect x=\"282\" y=\"{}\" width=\"150\" height=\"1\" fill=\"{rule}\"/>", y + 1.0);
         let mut x = 520.0;
         for c in r.top.iter().filter(|c| c.token != r.chosen.token).take(4) {
             let label = format!("{} {}", cut_chars(&c.text, 9), pct(c.p));
@@ -376,6 +381,8 @@ fn wrap(pieces: &[(String, f32)], width: usize) -> Vec<Vec<(String, f32)>> {
                 len = 0;
             }
             if let Some(l) = lines.last_mut() {
+                // A line does not start with the space that separated it from the last one.
+                let part = if l.is_empty() { part.trim_start_matches(' ') } else { part };
                 l.push((part.to_owned(), *p));
             }
             len += n;

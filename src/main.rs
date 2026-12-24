@@ -259,7 +259,7 @@ fn cmd_look(a: &Args) -> CliResult<()> {
     drop(out);
     if let Some(svg_path) = a.flags.get("svg") {
         let meta = Meta {
-            model: if model.config.name.is_empty() { file } else { model.config.name.clone() },
+            model: file.strip_suffix(".gguf").unwrap_or(&file).to_owned(),
             dtype: model.dtype().name().to_owned(),
             prompt: prompt.to_owned(),
             sampler: sampler_desc,
