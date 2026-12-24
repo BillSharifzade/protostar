@@ -80,7 +80,7 @@ Top-1 agreement on the quantised files is 95–97%; the disagreements are cases 
 Measured on 2026-12-25 with:
 
 ```sh
-PROMPT=64 GEN=32 THREADS="1 4" REPS=3 REFERENCE=1 scripts/bench.sh
+REFERENCE=1 scripts/bench.sh     # about four minutes; without REFERENCE=1 it skips llama.cpp
 ```
 
 Conditions, which matter a great deal here:
@@ -109,7 +109,7 @@ What I take from this, and no more:
 * **Memory** does not depend on load, so it is the figure to trust. protostar's peak resident memory is close to the file size plus a few MiB, and 5–40% below llama.cpp's on these files.
 * **Speed**: llama.cpp was faster in most cells, often by a clear factor on prompt processing. The load on this machine is too high to say by how much. protostar's kernels are the AVX2 integer and float dot products and nothing more; I have not tuned them further.
 * The 4-thread rows are mostly slower than the 1-thread rows. With the CPUs oversubscribed, a thread that is waiting for a descheduled one wastes its time slice. I did not measure the thread scaling on an idle machine.
-* `protostar --kernels scalar` is slower than AVX2; I did not measure by how much.
+* `--kernels scalar` is slower than AVX2; I did not measure by how much.
 
 ## Design decisions
 

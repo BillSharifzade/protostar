@@ -2,7 +2,8 @@
 # Reproduces the speed and memory figures in the README.
 #
 #   scripts/fetch-models.sh        # once; downloads the models into ./models
-#   scripts/bench.sh               # about two minutes
+#   scripts/bench.sh               # protostar only
+#   REFERENCE=1 scripts/bench.sh   # and llama.cpp; about four minutes on the machine in the README
 #
 # For every model in $MODELS and every thread count in $THREADS it runs `protostar bench` in its
 # own process (so peak memory is per run) and prints a Markdown table. With REFERENCE=1 and docker
@@ -12,8 +13,8 @@
 # Conditions recorded in the output: CPU, the CPUs this process may use, load average before and
 # after, and the commit. Timings on a shared machine are noisy; read the load average.
 #
-# Variables: MODELS (default models), PATTERN (file name glob, default *), THREADS (default "1 2 4"),
-# PROMPT (default 128), GEN (default 64), REPS (default 3), REFERENCE (default 0), LLAMA_IMAGE,
+# Variables: MODELS (default models), PATTERN (file name glob, default *), THREADS (default "1 4"),
+# PROMPT (default 64), GEN (default 32), REPS (default 3), REFERENCE (default 0), LLAMA_IMAGE,
 # BIN (a protostar binary to use instead of building one).
 #
 # Each cell is the best of REPS runs, because other work on the machine only ever slows a run
@@ -22,9 +23,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 models="${MODELS:-models}"
-threads="${THREADS:-1 2 4}"
-n_prompt="${PROMPT:-128}"
-n_gen="${GEN:-64}"
+threads="${THREADS:-1 4}"
+n_prompt="${PROMPT:-64}"
+n_gen="${GEN:-32}"
 reps="${REPS:-3}"
 image="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full}"
 
