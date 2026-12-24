@@ -13,7 +13,10 @@
 # after, and the commit. Timings on a shared machine are noisy; read the load average.
 #
 # Variables: MODELS (default models), PATTERN (file name glob, default *), THREADS (default "1 2 4"),
-# PROMPT (default 128), GEN (default 64), REFERENCE (default 0), LLAMA_IMAGE.
+# PROMPT (default 128), GEN (default 64), REPS (default 3), REFERENCE (default 0), LLAMA_IMAGE.
+#
+# Each cell is the best of REPS runs, because other work on the machine only ever slows a run
+# down. For llama.cpp that means REPS separate one-run invocations of llama-bench.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +24,7 @@ models="${MODELS:-models}"
 threads="${THREADS:-1 2 4}"
 n_prompt="${PROMPT:-128}"
 n_gen="${GEN:-64}"
+reps="${REPS:-3}"
 image="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full}"
 
 cargo build --release --quiet
@@ -30,7 +34,7 @@ cpu="$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)"
 echo "machine:   $cpu"
 echo "allowed:   $(nproc) CPUs ($(grep Cpus_allowed_list /proc/self/status | cut -f2))"
 echo "load:      $(cut -d' ' -f1-3 /proc/loadavg) before"
-echo "command:   $0 (prompt $n_prompt tokens, generate $n_gen tokens, median of 3 runs per cell)"
+echo "command:   $0 (prompt $n_prompt tokens, generate $n_gen tokens, best of $reps runs per cell)"
 
 shopt -s nullglob
 files=("$models"/${PATTERN:-*}.gguf)
@@ -49,7 +53,7 @@ if [[ "${REFERENCE:-0}" != "only" ]]; then
   echo "|---|---|--:|--:|--:|--:|--:|"
   for f in "${files[@]}"; do
     for t in $threads; do
-      "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --tsv |
+      "$bin" bench "$f" --threads "$t" --prompt "$n_prompt" --gen "$n_gen" --reps "$reps" --tsv |
         awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7, $8}'
     done
   done
@@ -64,20 +68,24 @@ if [[ "${REFERENCE:-0}" == "1" || "${REFERENCE:-0}" == "only" ]]; then
   for f in "${files[@]}"; do
     base="$(basename "$f")"
     for t in $threads; do
-      # llama-bench runs in the background so that its peak resident set (VmHWM, the figure
-      # `protostar bench` reports) can be read from /proc just before it exits.
-      out="$(docker run --rm --memory=1g --cpus="$t" -v "$(cd "$(dirname "$f")" && pwd):/models:ro" \
-        --entrypoint sh "$image" -c \
-        "/app/llama-bench -m /models/$base -t $t -p $n_prompt -n $n_gen -r 3 -o csv -ngl 0 >/tmp/bench.csv 2>/dev/null & p=\$!; h=0; \
-         while kill -0 \$p 2>/dev/null; do v=\$(awk '/VmHWM/ {print \$2}' /proc/\$p/status 2>/dev/null); [ -n \"\$v\" ] && h=\$v; sleep 0.05; done; \
-         cat /tmp/bench.csv; echo PEAK_KB \$h")"
-      echo "$out" | awk -F, -v m="$base" -v t="$t" '
-        /^PEAK_KB/ { split($0, a, " "); peak = a[2] / 1024; next }
+      all=""
+      for _ in $(seq "$reps"); do
+        # llama-bench runs in the background so that its peak resident set (VmHWM, the figure
+        # `protostar bench` reports) can be read from /proc just before it exits.
+        all+="$(docker run --rm --memory=1g --cpus="$t" -v "$(cd "$(dirname "$f")" && pwd):/models:ro" \
+          --entrypoint sh "$image" -c \
+          "/app/llama-bench -m /models/$base -t $t -p $n_prompt -n $n_gen -r 1 -o csv -ngl 0 >/tmp/bench.csv 2>/dev/null & p=\$!; h=0; \
+           while kill -0 \$p 2>/dev/null; do v=\$(awk '/VmHWM/ {print \$2}' /proc/\$p/status 2>/dev/null); [ -n \"\$v\" ] && h=\$v; sleep 0.05; done; \
+           cat /tmp/bench.csv; echo PEAK_KB \$h")"$'\n'
+      done
+      echo "$all" | awk -F, -v m="$base" -v t="$t" '
+        /^PEAK_KB/ { split($0, a, " "); if (a[2] / 1024 > peak) peak = a[2] / 1024; next }
         { gsub(/"/, "") }
         /^build_commit/ { for (i = 1; i <= NF; i++) col[$i] = i; next }
         col["n_prompt"] && NF > 10 {
-          if ($col["n_prompt"] > 0 && $col["n_gen"] == 0) pp = $col["avg_ts"]
-          if ($col["n_gen"] > 0 && $col["n_prompt"] == 0) tg = $col["avg_ts"]
+          v = $col["avg_ts"] + 0
+          if ($col["n_prompt"] > 0 && $col["n_gen"] == 0 && v > pp) pp = v
+          if ($col["n_gen"] > 0 && $col["n_prompt"] == 0 && v > tg) tg = v
         }
         END { printf "| %s | %s | %.1f | %.1f | %.0f |\n", m, t, pp, tg, peak }'
     done

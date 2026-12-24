@@ -45,14 +45,15 @@ options (where they apply):
   --color WHEN       auto, always or never (look)
   --no-special       do not add the beginning-of-text token (tokenize)
   --dtype T / --vocab V / --seed S   f32|f16|q8_0|q4_0|q4_1, bpe|spm (tiny-model)
-  --prompt N / --gen N               prompt and generation lengths (bench; default 128 and 64)
+  --prompt N / --gen N / --reps N    prompt length, tokens generated, repeats (bench; 128, 64, 3).
+                                     The best repeat is reported.
   --tsv                              no header line (bench)
   -h, --help, -V, --version
 ";
 
 const VALUE_FLAGS: &[&str] = &[
     "n", "temp", "top-k", "top-p", "seed", "threads", "kernels", "ctx", "system", "top", "svg", "color", "dtype",
-    "vocab", "prompt", "gen",
+    "vocab", "prompt", "gen", "reps",
 ];
 const SWITCHES: &[&str] = &["chat", "echo", "stats", "no-special", "help", "version", "tsv"];
 
@@ -336,9 +337,11 @@ fn peak_rss_mib() -> Option<f64> {
     Some(kb / 1024.0)
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied().unwrap_or(0.0)
+/// The best value: other work on the machine only ever slows a run down, so the best of several
+/// runs is the closest to what the program can do.
+fn best(v: &[f64], larger_is_better: bool) -> f64 {
+    let pick = if larger_is_better { f64::max } else { f64::min };
+    v.iter().copied().reduce(pick).unwrap_or(0.0)
 }
 
 fn cmd_bench(a: &Args) -> CliResult<()> {
@@ -354,7 +357,8 @@ fn cmd_bench(a: &Args) -> CliResult<()> {
     let synthetic: Vec<u32> =
         (0..n_prompt as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % vocab.max(1)).collect();
     let (mut pp, mut tg, mut ttft) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..3 {
+    let reps: usize = a.num("reps")?.unwrap_or(3);
+    for _ in 0..reps.max(1) {
         let mut s = Session::new(&model, &rt, ctx).map_err(|e| e.to_string())?;
         let t = Instant::now();
         s.forward(&synthetic).map_err(|e| e.to_string())?;
@@ -381,9 +385,9 @@ fn cmd_bench(a: &Args) -> CliResult<()> {
         model.dtype().name(),
         rt.kernels.name(),
         rt.pool.threads(),
-        median(pp),
-        median(tg),
-        median(ttft),
+        best(&pp, true),
+        best(&tg, true),
+        best(&ttft, false),
         rss,
         load_ms
     );
