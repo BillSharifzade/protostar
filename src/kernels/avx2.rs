@@ -405,7 +405,6 @@ fn quantize(x: &[f32], scales: &mut [f32], qs: &mut [i8]) {
         *scale = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(d)));
         let idv = _mm256_set1_ps(id);
         let (lowest, highest) = (_mm256_set1_ps(-127.0), _mm256_set1_ps(127.0));
-        let (lowest, highest) = (_mm256_set1_ps(-128.0), _mm256_set1_ps(127.0));
         let r = v.map(|x| {
             let s = _mm256_mul_ps(x, idv);
             // NaN becomes 0, and the range is cut to -127..=127 as in the scalar code, so that an

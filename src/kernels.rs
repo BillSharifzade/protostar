@@ -343,7 +343,7 @@ mod tests {
             blocks in 1usize..12,
             seed in any::<u64>(),
             scale in prop_oneof![Just(0.0f32), Just(1e-30f32), 0.001f32..1000.0, Just(1e30f32)],
-            special in 0u8..4,
+            special in 0u8..5,
         ) {
             let Some(simd) = avx2_or_skip() else { return Ok(()) };
             let mut state = seed | 1;
@@ -362,6 +362,9 @@ mod tests {
                     (2, 3) => *v = f32::INFINITY,
                     (3, 0) => *v = -0.0,
                     (3, 1) => *v = f32::MIN_POSITIVE / 4.0,
+                    // Tiny values of both signs: `127 / amax` overflows to infinity, so the scaled values
+                    // are infinite and must saturate to -127 and 127 alike.
+                    (4, _) => *v = if i % 2 == 0 { f32::MIN_POSITIVE / 4.0 } else { -f32::MIN_POSITIVE / 4.0 },
                     _ => {}
                 }
             }
