@@ -69,8 +69,16 @@ below 32767. A test checks the extreme case.
 ## Threads
 
 The pool has N-1 workers and the calling thread takes part. A job is a function and a range of
-chunk indices. Workers spin briefly and then sleep on a condition variable, so a decode step, which
-issues many short jobs, does not pay for a wake-up each time, and an idle pool uses no CPU.
+chunk indices. Workers spin briefly, then yield the CPU a few dozen times, then sleep on a condition
+variable, so a decode step, which issues many short jobs, does not pay for a wake-up each time, and
+an idle pool uses no CPU. The caller waits for the workers the same way, so on a machine with fewer
+free CPUs than threads the spinning does not take the time slice of a thread that has work to do.
+
+The pool runs one job at a time. A flag is taken for the whole of `run`; a second caller, whether
+another thread or a job that calls the pool again, finds it taken and runs its chunks itself, in
+order, instead of waiting. That keeps the shared counters single-owner, and nesting cannot
+deadlock. `for_each_chunk` also clamps every slice to the buffer, so a bad chunk index could not
+reach outside it even if that guarantee failed.
 
 Each output element is computed by exactly one thread, in a fixed order, so the logits do not
 depend on the thread count. A test checks that bitwise.
@@ -83,9 +91,14 @@ RoPE frequencies come from the model's `rope.freq_base`, optional `rope_freqs.we
 linear scaling; other scaling schemes are refused with an error.
 
 The KV cache is f32, laid out `[kv head][position][head dim]`, so one head's keys are contiguous
-and the score loop is a run of dot products. A prompt is processed in batches of up to 64 tokens;
-a batch reads each weight row once for all its tokens, which is where prompt speed comes from.
-Generation is the one-token case and is limited by memory bandwidth.
+and the score loop is a run of dot products. A prompt is processed in batches of up to 64 tokens.
+Within a batch, a thread takes a chunk of weight rows and walks down it for four tokens at a time:
+each weight block is loaded and decoded once and used for four activation rows, with a separate
+running sum for each. The four activations stay in the first-level cache and the chunk of weight
+rows in the second-level cache across the groups. The quantised four-column kernels do the same
+operations in the same order as the one-column ones, so a prompt gives the same logits however it
+is split into batches (a test checks this). Generation is the one-token case and is limited by
+memory bandwidth.
 
 ## Tokenisers
 
