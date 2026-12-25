@@ -667,7 +667,10 @@ fn matmul(rt: &Runtime, w: &Matrix, x: &[f32], xq: &Q8Batch, n: usize, out: &mut
     let rows = w.rows;
     let cols = w.cols;
     let k = &rt.kernels;
-    let chunk = rows.div_ceil(rt.pool.threads() * 4).max(4);
+    // A chunk of rows is the unit of work handed to a thread. It should hold enough
+    // multiply-adds to be worth the hand-out (about 16k), and there should be a few chunks per
+    // thread so that the last one does not leave the others waiting.
+    let chunk = rows.div_ceil(rt.pool.threads() * 4).max((16_384 / cols.max(1)).max(4)).min(rows.max(1));
     out.resize(n * rows, 0.0);
     let quantised = matches!(w.dtype, DType::Q4_0 | DType::Q4_1 | DType::Q8_0);
     let act = |t: usize| -> (&[f32], &[f32], &[i8]) {
@@ -683,13 +686,34 @@ fn matmul(rt: &Runtime, w: &Matrix, x: &[f32], xq: &Q8Batch, n: usize, out: &mut
         });
         return;
     }
+    // Several tokens: rows are computed into `tmp` as `[row][token]`, four tokens at a time so
+    // that each weight row is read once for four activations. The four activations stay in the
+    // first-level cache while the thread walks down its chunk of rows, and the chunk of weight
+    // rows (a few hundred KB at most) stays in the second-level cache across the token groups.
     tmp.resize(n * rows, 0.0);
     rt.pool.for_each_chunk(tmp, chunk * n, |ci, part| {
-        for (j, per_token) in part.chunks_exact_mut(n).enumerate() {
-            let row = w.row(ci * chunk + j);
-            for (t, o) in per_token.iter_mut().enumerate() {
-                let (xf, xs, xi) = act(t);
-                *o = k.dot_row(w.dtype, row, xf, xs, xi);
+        let r0 = ci * chunk;
+        let n_rows = part.len() / n;
+        let mut t = 0;
+        while t + 4 <= n {
+            let cols4 = [act(t), act(t + 1), act(t + 2), act(t + 3)];
+            let xf: [&[f32]; 4] = cols4.map(|a| a.0);
+            let xs: [&[f32]; 4] = cols4.map(|a| a.1);
+            let xi: [&[i8]; 4] = cols4.map(|a| a.2);
+            for j in 0..n_rows {
+                let res = k.dot_row4(w.dtype, w.row(r0 + j), &xf, &xs, &xi);
+                if let Some(dst) = part.get_mut(j * n + t..j * n + t + 4) {
+                    dst.copy_from_slice(&res);
+                }
+            }
+            t += 4;
+        }
+        for t in t..n {
+            let (xf, xs, xi) = act(t);
+            for j in 0..n_rows {
+                if let Some(o) = part.get_mut(j * n + t) {
+                    *o = k.dot_row(w.dtype, w.row(r0 + j), xf, xs, xi);
+                }
             }
         }
     });

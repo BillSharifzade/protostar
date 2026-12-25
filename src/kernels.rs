@@ -35,6 +35,9 @@ impl std::str::FromStr for Choice {
     }
 }
 
+/// Four quantised activation rows (scales and values) against one weight row.
+pub(crate) type Dot4Quant = fn(&[u8], &[&[f32]; 4], &[&[i8]; 4]) -> [f32; 4];
+
 /// The kernel table.
 #[derive(Clone, Copy)]
 pub struct Kernels {
@@ -46,6 +49,11 @@ pub struct Kernels {
     dot_q4_0: fn(&[u8], &[f32], &[i8]) -> f32,
     dot_q4_1: fn(&[u8], &[f32], &[i8]) -> f32,
     axpy: fn(f32, &[f32], &mut [f32]),
+    dot4_f32w: fn(&[u8], &[&[f32]; 4]) -> [f32; 4],
+    dot4_f16: fn(&[u8], &[&[f32]; 4]) -> [f32; 4],
+    dot4_q8_0: Dot4Quant,
+    dot4_q4_0: Dot4Quant,
+    dot4_q4_1: Dot4Quant,
 }
 
 impl std::fmt::Debug for Kernels {
@@ -57,7 +65,21 @@ impl std::fmt::Debug for Kernels {
 impl Kernels {
     /// The portable kernels.
     pub fn scalar() -> Self {
-        Self { name: "scalar", dot_f32, dot_f32w, dot_f16, dot_q8_0, dot_q4_0, dot_q4_1, axpy }
+        Self {
+            name: "scalar",
+            dot_f32,
+            dot_f32w,
+            dot_f16,
+            dot_q8_0,
+            dot_q4_0,
+            dot_q4_1,
+            axpy,
+            dot4_f32w,
+            dot4_f16,
+            dot4_q8_0,
+            dot4_q4_0,
+            dot4_q4_1,
+        }
     }
 
     /// The AVX2 kernels, if this CPU can run them.
@@ -112,6 +134,47 @@ impl Kernels {
             DType::Q4_1 => (self.dot_q4_1)(row, xs, xq),
         }
     }
+}
+
+impl Kernels {
+    /// [`Kernels::dot_row`] for four activation rows at once, reading the weight row only once.
+    ///
+    /// Element `c` of the result is the dot product with activation `c`. For the quantised
+    /// types it is bit for bit what `dot_row` gives for that activation; for `F32` and `F16`
+    /// it can differ in the last bits, because the sums are accumulated in a different order.
+    #[inline]
+    pub fn dot_row4(&self, dtype: DType, row: &[u8], xf: &[&[f32]; 4], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+        match dtype {
+            DType::F32 => (self.dot4_f32w)(row, xf),
+            DType::F16 => (self.dot4_f16)(row, xf),
+            DType::Q8_0 => (self.dot4_q8_0)(row, xs, xq),
+            DType::Q4_0 => (self.dot4_q4_0)(row, xs, xq),
+            DType::Q4_1 => (self.dot4_q4_1)(row, xs, xq),
+        }
+    }
+}
+
+// The portable four-column kernels are four single dot products: that is the specification of
+// what the AVX2 versions compute.
+
+pub(crate) fn dot4_f32w(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    x.map(|x| dot_f32w(w, x))
+}
+
+pub(crate) fn dot4_f16(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    x.map(|x| dot_f16(w, x))
+}
+
+pub(crate) fn dot4_q8_0(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    std::array::from_fn(|c| dot_q8_0(w, xs[c], xq[c]))
+}
+
+pub(crate) fn dot4_q4_0(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    std::array::from_fn(|c| dot_q4_0(w, xs[c], xq[c]))
+}
+
+pub(crate) fn dot4_q4_1(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    std::array::from_fn(|c| dot_q4_1(w, xs[c], xq[c]))
 }
 
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -263,6 +326,56 @@ mod tests {
                 decode_row(dtype, &row, &mut dec);
                 let abs: f32 = dec.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>() * 1.1;
                 prop_assert!((s - v).abs() <= tolerance(n, abs), "{dtype:?}: {s} vs {v}");
+            }
+        }
+
+        /// Four columns at once give what four single dot products give.
+        #[test]
+        fn four_columns_match_single_columns(
+            blocks in 0usize..20,
+            extra in 0usize..8,
+            seed in any::<u64>(),
+            scale in 0.001f32..50.0,
+        ) {
+            let mut state = seed | 1;
+            let mut next = move || {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+            };
+            for dtype in [DType::F32, DType::F16, DType::Q8_0, DType::Q4_0, DType::Q4_1] {
+                // Quantised rows are whole blocks; float rows may end in a partial group.
+                let n = blocks * QK + if matches!(dtype, DType::F32 | DType::F16) { extra } else { 0 };
+                let w: Vec<f32> = (0..n).map(|_| next() * scale).collect();
+                let xs_f: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| next() * 3.0).collect()).collect();
+                let mut batches = Vec::new();
+                for x in &xs_f {
+                    let mut q = Q8Batch::default();
+                    let m = n - n % QK;
+                    q.quantize(&x[..m], m);
+                    batches.push(q);
+                }
+                let row = encode(dtype, &w).unwrap();
+                let xf: [&[f32]; 4] = std::array::from_fn(|c| xs_f[c].as_slice());
+                let xs: [&[f32]; 4] = std::array::from_fn(|c| batches[c].row(0).0);
+                let xq: [&[i8]; 4] = std::array::from_fn(|c| batches[c].row(0).1);
+                let mut dec = vec![0.0; n];
+                decode_row(dtype, &row, &mut dec);
+                let quantised = !matches!(dtype, DType::F32 | DType::F16);
+                let mut sets = vec![Kernels::scalar()];
+                sets.extend(Kernels::avx2());
+                for k in sets {
+                    let four = k.dot_row4(dtype, &row, &xf, &xs, &xq);
+                    for c in 0..4 {
+                        let one = k.dot_row(dtype, &row, xf[c], xs[c], xq[c]);
+                        if quantised || k.name() == "scalar" {
+                            // Same operations in the same order: identical bits.
+                            prop_assert_eq!(four[c].to_bits(), one.to_bits(), "{:?} {} column {}", dtype, k.name(), c);
+                        } else {
+                            let abs: f32 = dec.iter().zip(xf[c]).map(|(a, b)| (a * b).abs()).sum::<f32>() * 1.1;
+                            prop_assert!((four[c] - one).abs() <= tolerance(n, abs), "{dtype:?}: {} vs {one}", four[c]);
+                        }
+                    }
+                }
             }
         }
     }

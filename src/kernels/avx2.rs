@@ -22,6 +22,11 @@ pub(super) fn table() -> Option<Kernels> {
             dot_q4_0: dot_q4_0_entry,
             dot_q4_1: dot_q4_1_entry,
             axpy: axpy_entry,
+            dot4_f32w: dot4_f32w_entry,
+            dot4_f16: dot4_f16_entry,
+            dot4_q8_0: dot4_q8_0_entry,
+            dot4_q4_0: dot4_q4_0_entry,
+            dot4_q4_1: dot4_q4_1_entry,
         })
     } else {
         None
@@ -54,9 +59,40 @@ fn dot_q4_1_entry(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     // SAFETY: as above.
     unsafe { dot_q4_1(w, xs, xq) }
 }
+fn dot4_f32w_entry(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    // SAFETY: as above.
+    unsafe { dot4_f32w(w, x) }
+}
+fn dot4_f16_entry(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    // SAFETY: as above, plus F16C.
+    unsafe { dot4_f16(w, x) }
+}
+fn dot4_q8_0_entry(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    // SAFETY: as above.
+    unsafe { dot4_q8_0(w, xs, xq) }
+}
+fn dot4_q4_0_entry(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    // SAFETY: as above.
+    unsafe { dot4_q4_0(w, xs, xq) }
+}
+fn dot4_q4_1_entry(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    // SAFETY: as above.
+    unsafe { dot4_q4_1(w, xs, xq) }
+}
 fn axpy_entry(a: f32, x: &[f32], y: &mut [f32]) {
     // SAFETY: as above.
     unsafe { axpy(a, x, y) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn hsum4(acc: [__m256; 4]) -> [f32; 4] {
+    [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
+}
+
+/// One half-precision value as `f32` (exact), with the F16C instruction instead of bit twiddling.
+#[target_feature(enable = "f16c")]
+fn half(h: u16) -> f32 {
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(h))))
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -151,7 +187,7 @@ fn dot_i8x32(w: __m256i, x: __m256i) -> __m256i {
 fn dot_q8_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mut acc = _mm256_setzero_ps();
     for ((wb, &dx), xb) in w.as_chunks::<34>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
-        let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
+        let dw = half(crate::quant::le_u16(wb));
         // SAFETY: `wb` has 34 bytes: the 32 quants start at offset 2. `xb` has 32 values.
         let (wq, xv) =
             unsafe { (_mm256_loadu_si256(wb.as_ptr().add(2).cast()), _mm256_loadu_si256(xb.as_ptr().cast())) };
@@ -167,7 +203,7 @@ fn dot_q4_0(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let mask = _mm_set1_epi8(0x0f);
     let eight = _mm256_set1_epi8(8);
     for ((wb, &dx), xb) in w.as_chunks::<18>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
-        let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
+        let dw = half(crate::quant::le_u16(wb));
         // SAFETY: `wb` has 18 bytes: 16 nibble bytes start at offset 2. `xb` has 32 values.
         let (raw, xv) = unsafe { (_mm_loadu_si128(wb.as_ptr().add(2).cast()), _mm256_loadu_si256(xb.as_ptr().cast())) };
         // Low nibbles are elements 0..16, high nibbles elements 16..32.
@@ -187,8 +223,8 @@ fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
     let ones8 = _mm256_set1_epi8(1);
     let ones16 = _mm256_set1_epi16(1);
     for ((wb, &dx), xb) in w.as_chunks::<20>().0.iter().zip(xs).zip(xq.as_chunks::<QK>().0) {
-        let dw = crate::quant::f16_to_f32(crate::quant::le_u16(wb));
-        let mw = crate::quant::f16_to_f32(crate::quant::le_u16(wb.get(2..).unwrap_or(&[])));
+        let dw = half(crate::quant::le_u16(wb));
+        let mw = half(crate::quant::le_u16(wb.get(2..).unwrap_or(&[])));
         // SAFETY: `wb` has 20 bytes: 16 nibble bytes start at offset 4. `xb` has 32 values.
         let (raw, xv) = unsafe { (_mm_loadu_si128(wb.as_ptr().add(4).cast()), _mm256_loadu_si256(xb.as_ptr().cast())) };
         let lo = _mm_and_si128(raw, mask);
@@ -201,6 +237,135 @@ fn dot_q4_1(w: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
         acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(xsum), _mm256_set1_ps(mw * dx), acc);
     }
     hsum(acc)
+}
+
+// Four activation rows against one weight row. Each weight block is loaded and decoded once and
+// used for all four rows; the four running sums are independent, which also hides the latency of
+// the multiply-add. Per row the operations and their order are those of the single-row kernels
+// above, so the quantised results are identical to them bit for bit.
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn dot4_q8_0(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    let xq = (*xq).map(|v| v.as_chunks::<QK>().0);
+    let nb = xs.iter().map(|s| s.len()).chain(xq.iter().map(|q| q.len())).min().unwrap_or(0);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for (b, wb) in w.as_chunks::<34>().0.iter().take(nb).enumerate() {
+        let dw = half(crate::quant::le_u16(wb));
+        // SAFETY: `wb` has 34 bytes: the 32 quants start at offset 2.
+        let wq = unsafe { _mm256_loadu_si256(wb.as_ptr().add(2).cast()) };
+        let (aw, ones) = (_mm256_sign_epi8(wq, wq), _mm256_set1_epi16(1));
+        for c in 0..4 {
+            // SAFETY: `b < nb <= xq[c].len()`, and a chunk holds 32 values.
+            let xv = unsafe { _mm256_loadu_si256(xq[c][b].as_ptr().cast()) };
+            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, wq)), ones);
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(dw * xs[c][b]), acc[c]);
+        }
+    }
+    hsum4(acc)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn dot4_q4_0(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    let xq = (*xq).map(|v| v.as_chunks::<QK>().0);
+    let nb = xs.iter().map(|s| s.len()).chain(xq.iter().map(|q| q.len())).min().unwrap_or(0);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mask = _mm_set1_epi8(0x0f);
+    let eight = _mm256_set1_epi8(8);
+    for (b, wb) in w.as_chunks::<18>().0.iter().take(nb).enumerate() {
+        let dw = half(crate::quant::le_u16(wb));
+        // SAFETY: `wb` has 18 bytes: 16 nibble bytes start at offset 2.
+        let raw = unsafe { _mm_loadu_si128(wb.as_ptr().add(2).cast()) };
+        let lo = _mm_and_si128(raw, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask);
+        let q = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), eight);
+        for c in 0..4 {
+            // SAFETY: `b < nb <= xq[c].len()`, and a chunk holds 32 values.
+            let xv = unsafe { _mm256_loadu_si256(xq[c][b].as_ptr().cast()) };
+            let p = _mm256_cvtepi32_ps(dot_i8x32(q, xv));
+            acc[c] = _mm256_fmadd_ps(p, _mm256_set1_ps(dw * xs[c][b]), acc[c]);
+        }
+    }
+    hsum4(acc)
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+fn dot4_q4_1(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
+    let xq = (*xq).map(|v| v.as_chunks::<QK>().0);
+    let nb = xs.iter().map(|s| s.len()).chain(xq.iter().map(|q| q.len())).min().unwrap_or(0);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mask = _mm_set1_epi8(0x0f);
+    let (ones8, ones16) = (_mm256_set1_epi8(1), _mm256_set1_epi16(1));
+    for (b, wb) in w.as_chunks::<20>().0.iter().take(nb).enumerate() {
+        let dw = half(crate::quant::le_u16(wb));
+        let mw = half(crate::quant::le_u16(wb.get(2..).unwrap_or(&[])));
+        // SAFETY: `wb` has 20 bytes: 16 nibble bytes start at offset 4.
+        let raw = unsafe { _mm_loadu_si128(wb.as_ptr().add(4).cast()) };
+        let lo = _mm_and_si128(raw, mask);
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask);
+        let q = _mm256_set_m128i(hi, lo);
+        for c in 0..4 {
+            // SAFETY: `b < nb <= xq[c].len()`, and a chunk holds 32 values.
+            let xv = unsafe { _mm256_loadu_si256(xq[c][b].as_ptr().cast()) };
+            let qx = _mm256_madd_epi16(_mm256_maddubs_epi16(q, xv), ones16);
+            let xsum = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
+            let dx = xs[c][b];
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(qx), _mm256_set1_ps(dw * dx), acc[c]);
+            acc[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(xsum), _mm256_set1_ps(mw * dx), acc[c]);
+        }
+    }
+    hsum4(acc)
+}
+
+/// Four rows of float activations against one row of `f32` weights.
+#[target_feature(enable = "avx2,fma")]
+fn dot4_f32w(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    let n = (w.len() / 4).min(x.iter().map(|v| v.len()).min().unwrap_or(0));
+    let w = w.get(..n * 4).unwrap_or(&[]);
+    let xc = (*x).map(|v| v.get(..n).unwrap_or(&[]).as_chunks::<8>());
+    let (cw, rw) = w.as_chunks::<32>();
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for (b, wb) in cw.iter().enumerate() {
+        // SAFETY: `wb` holds 8 floats (32 bytes).
+        let wv = unsafe { _mm256_loadu_ps(wb.as_ptr().cast()) };
+        for c in 0..4 {
+            // SAFETY: every row has `n` floats and `b < n / 8`, so chunk `b` exists and holds 8.
+            let xv = unsafe { _mm256_loadu_ps(xc[c].0[b].as_ptr()) };
+            acc[c] = _mm256_fmadd_ps(wv, xv, acc[c]);
+        }
+    }
+    let mut out = hsum4(acc);
+    for (c, o) in out.iter_mut().enumerate() {
+        for (h, v) in rw.as_chunks::<4>().0.iter().zip(xc[c].1) {
+            *o += f32::from_le_bytes(*h) * v;
+        }
+    }
+    out
+}
+
+/// Four rows of float activations against one row of half-precision weights.
+#[target_feature(enable = "avx2,fma,f16c")]
+fn dot4_f16(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
+    let n = (w.len() / 2).min(x.iter().map(|v| v.len()).min().unwrap_or(0));
+    let w = w.get(..n * 2).unwrap_or(&[]);
+    let xc = (*x).map(|v| v.get(..n).unwrap_or(&[]).as_chunks::<8>());
+    let (cw, rw) = w.as_chunks::<16>();
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for (b, wb) in cw.iter().enumerate() {
+        // SAFETY: `wb` holds 8 halves (16 bytes).
+        let wv = _mm256_cvtph_ps(unsafe { _mm_loadu_si128(wb.as_ptr().cast()) });
+        for c in 0..4 {
+            // SAFETY: every row has `n` floats and `b < n / 8`, so chunk `b` exists and holds 8.
+            let xv = unsafe { _mm256_loadu_ps(xc[c].0[b].as_ptr()) };
+            acc[c] = _mm256_fmadd_ps(wv, xv, acc[c]);
+        }
+    }
+    let mut out = hsum4(acc);
+    for (c, o) in out.iter_mut().enumerate() {
+        for (h, v) in rw.as_chunks::<2>().0.iter().zip(xc[c].1) {
+            *o += half(crate::quant::le_u16(h)) * v;
+        }
+    }
+    out
 }
 
 #[target_feature(enable = "avx2,fma")]

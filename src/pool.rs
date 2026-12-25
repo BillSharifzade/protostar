@@ -365,7 +365,10 @@ mod tests {
                                 *x = (i * (3 + c as usize) + k) as u32 + c * 1000;
                             }
                         });
-                        assert!(v.iter().enumerate().all(|(k, &x)| x == k as u32 + c * 1000), "caller {c} round {round}");
+                        assert!(
+                            v.iter().enumerate().all(|(k, &x)| x == k as u32 + c * 1000),
+                            "caller {c} round {round}"
+                        );
                     }
                 })
             })
