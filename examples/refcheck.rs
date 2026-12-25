@@ -153,7 +153,7 @@ fn kernels(model: &Model, prompt: &str, steps: usize) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let server = flag(&args, "--server").unwrap_or_else(|| "http://127.0.0.1:41200".into());
+    let server = flag(&args, "--server").unwrap_or_else(|| "http://127.0.0.1:21200".into());
     let (Some(mode), Some(path)) = (args.first(), args.get(1)) else {
         eprintln!("usage: refcheck tokens|logits|kernels MODEL [PROMPT] [--steps N] [--server URL]");
         std::process::exit(2);

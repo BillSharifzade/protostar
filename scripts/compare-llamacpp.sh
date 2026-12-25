@@ -14,7 +14,7 @@
 set -euo pipefail
 
 models="${1:-models}"
-port="${PORT:-41200}"
+port="${PORT:-21200}"
 image="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:full}"
 name="protostar-ref-$$"
 refcheck="${REFCHECK:-}"
