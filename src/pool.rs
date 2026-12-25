@@ -170,31 +170,61 @@ impl Pool {
     pub fn for_each_chunk<T: Send>(&self, data: &mut [T], chunk: usize, f: impl Fn(usize, &mut [T]) + Sync) {
         let chunk = chunk.max(1);
         let len = data.len();
-        let n = len.div_ceil(chunk);
-        struct Base<T>(*mut T);
-        // SAFETY: each chunk index is handed out exactly once (see `drain`), so the slices
-        // built from the pointer below never overlap, and `T: Send` allows using them on
-        // other threads.
-        unsafe impl<T: Send> Sync for Base<T> {}
-        impl<T> Base<T> {
-            // A method, so that closures capture the whole `Base` (which is `Sync`) and not
-            // the bare pointer inside it.
-            fn at(&self, i: usize) -> *mut T {
-                self.0.wrapping_add(i)
-            }
-        }
         let base = Base(data.as_mut_ptr());
-        self.run(n, &|i| {
-            // Clamped, so that the slice below is inside `data` whatever index arrives.
-            let start = i.saturating_mul(chunk).min(len);
-            let end = start.saturating_add(chunk).min(len);
-            // SAFETY: `start <= end <= len`, so the range lies inside `data`, which is
-            // exclusively borrowed for the duration of `run`. Each index reaches this closure
-            // once, so no two calls receive overlapping ranges.
-            let part = unsafe { std::slice::from_raw_parts_mut(base.at(start), end - start) };
-            f(i, part);
+        self.run(len.div_ceil(chunk), &|i| {
+            // SAFETY: the range is clamped to `data`, which is exclusively borrowed for the
+            // duration of `run`, and each index reaches this closure once, so ranges are disjoint.
+            f(i, unsafe { slice(base.chunk(i, chunk, len)) });
         });
     }
+
+    /// Like [`Pool::for_each_chunk`] for two buffers at once: chunk `i` is `ca` elements of `a`
+    /// and `cb` of `b`, and the number of chunks is that of `a`. A chunk of `b` that lies past its
+    /// end is empty.
+    pub fn for_each_chunk2<A: Send, B: Send>(
+        &self,
+        a: &mut [A],
+        ca: usize,
+        b: &mut [B],
+        cb: usize,
+        f: impl Fn(usize, &mut [A], &mut [B]) + Sync,
+    ) {
+        let (ca, cb) = (ca.max(1), cb.max(1));
+        let (la, lb) = (a.len(), b.len());
+        let (ba, bb) = (Base(a.as_mut_ptr()), Base(b.as_mut_ptr()));
+        self.run(la.div_ceil(ca), &|i| {
+            // SAFETY: as in `for_each_chunk`, for each of the two buffers separately.
+            let (pa, pb) = unsafe { (slice(ba.chunk(i, ca, la)), slice(bb.chunk(i, cb, lb))) };
+            f(i, pa, pb);
+        });
+    }
+}
+
+/// The start of a buffer that a job hands out in disjoint chunks.
+struct Base<T>(*mut T);
+
+// SAFETY: chunks built from the pointer never overlap (each index is handed out exactly once, see
+// `drain`), and `T: Send` allows using them on other threads.
+unsafe impl<T: Send> Sync for Base<T> {}
+
+impl<T> Base<T> {
+    /// Chunk `i` of `chunk` elements in a buffer of `len`, as a pointer and a length, clamped to
+    /// the buffer so that the range lies inside it whatever index arrives.
+    fn chunk(&self, i: usize, chunk: usize, len: usize) -> (*mut T, usize) {
+        let start = i.saturating_mul(chunk).min(len);
+        let end = start.saturating_add(chunk).min(len);
+        (self.0.wrapping_add(start), end - start)
+    }
+}
+
+/// Builds the slice for a range from [`Base::chunk`].
+///
+/// # Safety
+/// The range must lie inside a buffer that is exclusively borrowed for as long as the slice is
+/// used, and no two live slices from the same buffer may overlap.
+unsafe fn slice<'a, T>((ptr, len): (*mut T, usize)) -> &'a mut [T] {
+    // SAFETY: by the contract.
+    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
 }
 
 impl Drop for Pool {
@@ -305,6 +335,27 @@ mod tests {
                 });
                 assert!(v.iter().enumerate().all(|(k, &x)| x == k as u32 + 1), "len={len} chunk={chunk}");
             }
+        }
+    }
+
+    #[test]
+    fn two_buffers_are_chunked_together() {
+        let pool = Pool::new(4);
+        for (la, lb) in [(0usize, 0usize), (10, 30), (100, 300), (97, 50), (50, 400)] {
+            let (ca, cb) = (7usize, 21usize);
+            let (mut a, mut b) = (vec![0u32; la], vec![0u32; lb]);
+            pool.for_each_chunk2(&mut a, ca, &mut b, cb, |i, pa, pb| {
+                for (k, x) in pa.iter_mut().enumerate() {
+                    *x = (i * ca + k) as u32 + 1;
+                }
+                for (k, x) in pb.iter_mut().enumerate() {
+                    *x = (i * cb + k) as u32 + 1;
+                }
+            });
+            assert!(a.iter().enumerate().all(|(k, &x)| x == k as u32 + 1), "a: la={la} lb={lb}");
+            // `b` is covered as far as the chunks of `a` reach.
+            let reach = (la.div_ceil(ca) * cb).min(lb);
+            assert!(b.iter().enumerate().all(|(k, &x)| if k < reach { x == k as u32 + 1 } else { x == 0 }));
         }
     }
 
