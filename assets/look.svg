@@ -3,7 +3,7 @@
 <style>text{font-family:'JetBrains Mono','SF Mono',ui-monospace,Menlo,Consolas,'DejaVu Sans Mono',monospace;font-size:14px;fill:#e6e4df}.d{fill:#7a7872}.a{fill:#ffb347}.t{font-size:12px;letter-spacing:.14em}.s{text-decoration:line-through}</style>
 <rect width="1040" height="944" fill="#0e0e0e"/>
 <text x="40" y="54" class="a" style="font-size:22px">protostar look</text>
-<text x="40" y="82" class="d">SmolLM2-135M-Instruct-Q8_0 · Q8_0 · avx2 kernels, 4 threads</text>
+<text x="40" y="82" class="d">SmolLM2-135M-Instruct-Q8_0 · Q8_0 · avx2 kernels, 6 threads</text>
 <text x="40" y="104" class="d">temperature 0.8 · top-k 40 · top-p 0.95 · seed 3</text>
 <text x="1000" y="104" class="d" text-anchor="end">· marks a leading space</text>
 <text x="40" y="128">prompt <tspan class="a">Why is the sky blue?</tspan></text>
