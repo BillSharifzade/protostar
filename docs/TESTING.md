@@ -1,7 +1,7 @@
 # Testing
 
 ```sh
-cargo test                                            # 68 tests, none needs a download
+cargo test                                            # 71 tests, none needs a download
 PROTOSTAR_MODELS=models cargo test --test tokenizer   # also checks token ids recorded from llama.cpp
 scripts/compare-llamacpp.sh models                    # logits against a live llama.cpp; needs docker
 ```

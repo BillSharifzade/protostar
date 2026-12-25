@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduces the speed and memory figures in docs/BENCHMARKS.md and the memory table in the README.
+# Reproduces the speed and memory figures in docs/BENCHMARKS.md and the README.
 #
 #   scripts/fetch-models.sh        # once; downloads the models into ./models
 #   scripts/bench.sh               # protostar only

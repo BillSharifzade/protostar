@@ -1,14 +1,14 @@
 # protostar
 
-A CPU inference engine for Llama-family models in GGUF files, in about 5,700 lines of Rust (unit tests included) with no machine-learning framework.
+A CPU inference engine for Llama-family models in GGUF files, in about 5,900 lines of Rust (unit tests included) with no machine-learning framework.
 
 ![protostar look: 24 generated tokens, each with its probability and the alternatives the model weighed](assets/look.svg)
 
-`protostar look` on SmolLM2-135M-Instruct (Q8_0). Every row is one generated token: how likely the model thought it was, what else it considered, and which of those the sampler cut (struck through). The image is the output of the second command below.
+`protostar look` on SmolLM2-135M-Instruct (Q8_0): one row per generated token, with its probability, the alternatives considered, and those the sampler cut (struck through). It is the output of the second command below.
 
 ## Try it in a minute
 
-Rust 1.90 or newer is needed (built and tested with 1.100). `scripts/fetch-models.sh models` downloads all six test models (about 650 MB); the command below fetches the one used here (145 MB) and checks it against a pinned SHA-256.
+Rust 1.90 or newer is needed (tested with 1.100). `scripts/fetch-models.sh models` downloads all six test models (about 650 MB); the command below fetches one (145 MB) and checks it against a pinned SHA-256.
 
 ```sh
 cargo build --release
@@ -40,9 +40,9 @@ protostar tiny-model FILE          # a small random model, for tests; it produce
                                 └─ matrix products: scalar or AVX2, split over a thread pool
 ```
 
-* The file is memory-mapped and every offset, count and length in it is checked before use. A truncated or corrupted file gives an error message.
-* Weights may be F32, F16, Q8_0, Q4_0 or Q4_1. Quantised matrices are multiplied in integers against 8-bit activations, as `ggml` does. A prompt is processed four tokens at a time per weight row.
-* Each kernel has a scalar version and an AVX2 version; the AVX2 one is chosen at run time if the CPU has it.
+* The file is memory-mapped and every offset, count and length in it is checked before use.
+* Weights may be F32, F16, Q8_0, Q4_0 or Q4_1. Quantised matrices are multiplied in integers against 8-bit activations, as `ggml` does. A prompt is processed four tokens at a time per weight row, and the sections between matrix products are split over the threads too.
+* Each kernel has a scalar version and an AVX2 version, chosen at run time.
 * The tokenizer is built from the vocabulary in the file (SentencePiece-style or byte-level BPE). Streaming output never prints half a character.
 * Sampling is a trait. `examples/choices.rs` is a complete second sampler that restricts the answer to a list of strings.
 
@@ -65,45 +65,44 @@ Compared with llama.cpp build 13681 (commit `1d113fe07`, CPU) on the same files,
 | stories15M Q8_0 | 160 | 155 | 0.28 | 0.055 |
 | stories15M Q4_0 | 160 | 157 | 0.46 | 0.058 |
 
-Float files agree to about a thousandth. Quantised files do not reproduce llama.cpp's logits exactly. Activations are rounded to 8 bits, which is a step function, so a one-bit difference in a float sum (from adding in a different order) can flip a rounding and move the logits by a few hundredths. protostar's own scalar and AVX2 kernels, which differ only in summation order, differ from each other by the same amount on the same files. The checks behind this are in [docs/ACCURACY.md](docs/ACCURACY.md); the conclusion is inferred from them, not proved.
+Float files agree to about a thousandth. Quantised files do not reproduce llama.cpp's logits exactly: activations are rounded to 8 bits, a step function, so a one-bit difference in a float sum can flip a rounding and move the logits by a few hundredths. protostar's own scalar and AVX2 kernels, which differ only in summation order, differ from each other by the same amount. [docs/ACCURACY.md](docs/ACCURACY.md) has the checks; the conclusion is inferred, not proved.
 
-## Memory
+## Speed and memory
 
-Peak resident memory (`VmHWM`, which includes the pages of the mapped file that were read) while processing a 64-token prompt and generating 32 tokens, on one thread. The llama.cpp figures are `llama-bench` build 13681 with its default f16 KV cache and batch sizes.
+Four threads on four performance cores of an Intel Core i7-13620H, a 64-token prompt and 32 generated tokens, best of three passes. llama.cpp is `llama-bench` from build 13681, pinned to the same cores at the same priority. Peak memory includes the pages of the mapped file that were read.
 
-| file | protostar MiB | llama.cpp MiB |
-|---|--:|--:|
-| SmolLM2-135M-Instruct f16 (271 MB) | 285 | 301 |
-| SmolLM2-135M-Instruct Q8_0 (145 MB) | 165 | 181 |
-| SmolLM2-135M-Instruct Q4_0 (92 MB) | 114 | 185 |
-| stories15M f32 (98 MB) | 77 | 121 |
-| stories15M Q8_0 (27 MB) | 33 | 49 |
-| stories15M Q4_0 (19 MB) | 30 | 45 |
+| file | prompt tok/s: protostar / llama.cpp | generate tok/s | peak MiB |
+|---|--:|--:|--:|
+| SmolLM2 f16 | 697 / 1,060 | 134 / 119 | 285 / 303 |
+| SmolLM2 Q8_0 | 611 / 1,141 | 187 / 185 | 165 / 183 |
+| SmolLM2 Q4_0 | 711 / 1,581 | 214 / 254 | 114 / 186 |
+| stories15M f32 | 8,668 / 12,949 | 669 / 587 | 77 / 118 |
+| stories15M Q8_0 | 8,458 / 18,407 | 2,052 / 1,747 | 33 / 53 |
+| stories15M Q4_0 | 8,443 / 23,848 | 2,008 / 2,083 | 30 / 51 |
 
-Conditions: Intel Core i7-13620H, six hardware threads, AVX2 kernels, measured on 2026-12-25 with `REFERENCE=1 scripts/bench.sh`. Speed figures and their conditions are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); no speed comparison with llama.cpp is made yet.
+llama.cpp processes prompts 1.5 to 2.8 times faster. Generation is closer: protostar is ahead on the f16 and f32 files and on stories15M Q8_0, level on SmolLM2 Q8_0 and behind on Q4_0; with one thread it is 1.4 to 2 times slower on the quantised files. protostar uses less memory in every row. One-thread figures and conditions: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Design decisions
 
-* **No dependencies for the maths.** The runtime dependencies are `memmap2` and `unicode-general-category`. Kernels, threads, tokenizers and sampling are in the repository.
+* **No dependencies for the maths.** The runtime dependencies are `memmap2` and `unicode-general-category`.
 * **Weights stay in the file.** Loading maps the file and checks it; nothing is copied or converted, so resident memory stays close to the file size.
 * **Results do not depend on the thread count.** Each output value is computed by one thread in a fixed order.
-* **`unsafe` in three small modules.** `mmap.rs`, `pool.rs` and `kernels/avx2.rs`. Each block has a `SAFETY:` comment, and the unsafe kernels are tested against the safe ones with property tests.
-* **The scalar kernels are the specification.** The AVX2 kernels must agree with them within `2·n·ε·Σ|terms|`; the integer part of a quantised dot product is exact on both sides.
+* **`unsafe` in three small modules.** `mmap.rs`, `pool.rs` and `kernels/avx2.rs`. Each block has a `SAFETY:` comment, and the kernels are tested against the safe ones.
+* **The scalar kernels are the specification.** The AVX2 kernels agree with them within `2·n·ε·Σ|terms|`; the integer part of a quantised dot product is exact.
 * **Errors, not panics, for input from files or the command line.** `unwrap`, `expect` and `panic` are denied by lint outside tests, and slice indexing in the parser.
 * **One job at a time in the pool.** A second caller, or a job that calls the pool again, runs serially.
 
 ## Limits
 
-* Llama architecture only. Tested on two models, SmolLM2-135M-Instruct and stories15M; no larger model has been run. No sliding-window attention, mixture-of-experts or other architectures. Rope scaling: none or linear.
+* Llama architecture only, tested on two small models (SmolLM2-135M-Instruct, stories15M); no larger model has been run. No sliding-window attention or mixture-of-experts. Rope scaling: none or linear.
 * Formats: F32, F16, Q8_0, Q4_0, Q4_1. K-quants and I-quants are refused with a message.
 * Tokenizers: SentencePiece-style (`llama`) and byte-level BPE (`gpt2`) with the `gpt-2`, `smollm` and `llama3` pre-tokenizers. Other pre-tokenizers are refused.
 * x86-64 with AVX2 gets the fast kernels; everything else runs the scalar ones, which are slower. No NEON, AVX-512 or GPU.
 * The KV cache is f32. The context is capped at 2048 by default (`--ctx`).
-* One conversation at a time; there is no server.
-* Quantised files do not reproduce llama.cpp's logits exactly (see above); float files agree to about 0.01.
+* One conversation at a time; no server.
 * A seed gives the same text at any thread count. Whether it gives the same text on other CPUs or C libraries was not checked.
 * The model file is mapped, not copied. If another process truncates it while protostar runs, reading it can fault.
-* Speed was measured on one machine, under load; see docs/BENCHMARKS.md.
+* Speed was measured on one machine only.
 
 ## Tests
 

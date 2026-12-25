@@ -1,104 +1,82 @@
 # Benchmarks
 
-`scripts/bench.sh` produces every figure below. Conditions are given next to each table. Wall-clock
-figures from a shared machine move a lot from run to run; the CPU-time column exists because it
-moves less.
+`scripts/bench.sh` produces every figure below.
 
 ```sh
 scripts/fetch-models.sh models
 scripts/bench.sh                  # protostar; one and four threads
-REFERENCE=1 scripts/bench.sh      # and llama.cpp's llama-bench, for the memory comparison
-BIN=target/release/protostar THREADS=1 PATTERN='stories15M*' scripts/bench.sh   # a small run
+REFERENCE=1 scripts/bench.sh      # and llama.cpp's llama-bench on the same files
+THREADS=1 PATTERN='stories15M*' scripts/bench.sh   # a small run
 ```
 
-Prompt 64 tokens, generate 32 tokens, best of 3 runs per cell. Each run is its own process, so peak
-resident memory is per run. Both programs are pinned to the same CPUs (`taskset` and
-`--cpuset-cpus`) and run at normal priority; the container is also limited to 1 GB.
+## Conditions
 
-## Speed
+* Intel Core i7-13620H, AVX2 kernels. No other benchmark ran on these CPUs, and the machine was otherwise close to idle (load average 0.7 to 3.4 during the runs).
+* One thread runs on one performance core; four threads run on four performance cores (CPUs 0, 2, 4, 6, one hardware thread per core). The script pins protostar with `taskset` and the llama.cpp container with `--cpuset-cpus`; both run at normal priority, and the container is limited to 1 GB.
+* llama.cpp is `llama-bench` from build 13681 (commit `1d113fe07`, image `ghcr.io/ggml-org/llama.cpp:full`) with its default f16 KV cache and batch sizes. protostar uses an f32 KV cache.
+* A 64-token prompt, then 32 generated tokens. Each run is its own process, so peak memory is per run.
+* Each cell is the best of three full passes of the script (each pass already takes the best of three runs), for both programs. A single pass moved by up to 30 percent from the next on this laptop, which changes clock speed with temperature and load; the best pass is the one closest to an idle core.
+* protostar commit `dfc940f`, 2026-12-25.
 
-Intel Core i7-13620H limited to six hardware threads (one fast core and four efficient cores, as
-reported by the operating system), AVX2 kernels, other programs using every CPU of the machine at the
-same time (load average 26 to 29). Measured on 2026-12-25 at commit `72f228c`, **before** the
-four-token prompt kernels below.
+## protostar
 
-| file | prompt tok/s | generate tok/s | first token ms |
-|---|--:|--:|--:|
-| SmolLM2-135M-Instruct f16 | 35.0 | 23.6 | 110.8 |
-| SmolLM2-135M-Instruct Q8_0 | 28.4 | 18.6 | 140.4 |
-| SmolLM2-135M-Instruct Q4_0 | 25.3 | 20.2 | 169.0 |
-| stories15M f32 | 650.7 | 129.9 | 11.8 |
-| stories15M Q8_0 | 450.8 | 172.8 | 13.7 |
-| stories15M Q4_0 | 413.3 | 198.3 | 14.4 |
+The CPU column is the CPU time of the calling thread per prompt token; with four threads it is the share of the work the calling thread did, not the total.
 
-One thread. These figures were taken on a machine that was not idle; the machine's load changes
-them by a factor of two in either direction, so they show the order of magnitude, not a ranking.
-Generation is limited by memory bandwidth.
+| file | threads | prompt tok/s | generate tok/s | first token ms | peak RSS MiB | prompt CPU µs per token |
+|---|--:|--:|--:|--:|--:|--:|
+| SmolLM2-135M-Instruct f16 | 1 | 232 | 56 | 22.8 | 285 | 4,300 |
+| SmolLM2-135M-Instruct f16 | 4 | 697 | 134 | 9.5 | 285 | 1,434 |
+| SmolLM2-135M-Instruct Q8_0 | 1 | 208 | 69 | 21.6 | 165 | 4,785 |
+| SmolLM2-135M-Instruct Q8_0 | 4 | 611 | 187 | 8.2 | 165 | 1,643 |
+| SmolLM2-135M-Instruct Q4_0 | 1 | 230 | 74 | 19.2 | 114 | 4,335 |
+| SmolLM2-135M-Instruct Q4_0 | 4 | 711 | 214 | 6.7 | 114 | 1,401 |
+| stories15M f32 | 1 | 3,142 | 301 | 4.2 | 77 | 327 |
+| stories15M f32 | 4 | 8,668 | 669 | 1.9 | 77 | 109 |
+| stories15M Q8_0 | 1 | 3,014 | 689 | 2.4 | 33 | 327 |
+| stories15M Q8_0 | 4 | 8,458 | 2,052 | 1.0 | 33 | 109 |
+| stories15M Q4_0 | 1 | 3,134 | 702 | 2.4 | 30 | 312 |
+| stories15M Q4_0 | 4 | 8,443 | 2,008 | 1.0 | 30 | 109 |
 
-## Prompt processing: one weight row for four tokens
+## llama.cpp
 
-Before, every output value was one dot product of a weight row with one activation row. Now a
-thread takes a chunk of weight rows and, for four tokens at a time, loads and decodes each weight
-block once and updates four running sums. Matrix chunks also hold at least about 16,000
-multiply-adds, so a small model such as stories15M is split into fewer, larger pieces.
-
-Measured as the CPU time of the calling thread per prompt token (`/proc/thread-self/schedstat`),
-with `--threads 1` pinned to one CPU, 64-token prompt, on the same file before and after, runs
-alternating, on the loaded machine described above. CPU time is itself inflated when another
-program shares the core (a hyperthread sibling), so the table gives the **median** of repeated
-runs, which was stable within each version, and the **fastest** run, which is closest to an idle
-core. Microseconds per prompt token; lower is better.
-
-| file | median before | median after | fastest before | fastest after |
+| file | threads | prompt tok/s | generate tok/s | peak RSS MiB |
 |---|--:|--:|--:|--:|
-| SmolLM2-135M-Instruct Q8_0 | 31,500 | 19,700 | 13,400 | 13,000 |
-| SmolLM2-135M-Instruct Q4_0 | 36,600 | 20,300 | 15,700 | 9,200 |
-| SmolLM2-135M-Instruct f16 | 26,100 | 16,500 | 25,700 | 16,200 |
-| stories15M Q8_0 | 2,200 | 1,400 | 2,000 | 700 |
-| stories15M f32 | 1,500 | 1,250 | 1,500 | 1,200 |
+| SmolLM2-135M-Instruct f16 | 1 | 329 | 55 | 302 |
+| SmolLM2-135M-Instruct f16 | 4 | 1,060 | 119 | 303 |
+| SmolLM2-135M-Instruct Q8_0 | 1 | 349 | 93 | 182 |
+| SmolLM2-135M-Instruct Q8_0 | 4 | 1,141 | 185 | 183 |
+| SmolLM2-135M-Instruct Q4_0 | 1 | 510 | 147 | 186 |
+| SmolLM2-135M-Instruct Q4_0 | 4 | 1,581 | 254 | 186 |
+| stories15M f32 | 1 | 3,872 | 286 | 121 |
+| stories15M f32 | 4 | 12,949 | 587 | 118 |
+| stories15M Q8_0 | 1 | 6,034 | 1,081 | 53 |
+| stories15M Q8_0 | 4 | 18,407 | 1,747 | 53 |
+| stories15M Q4_0 | 1 | 8,816 | 1,375 | 51 |
+| stories15M Q4_0 | 4 | 23,848 | 2,083 | 51 |
 
-Reading the table: on a contended core the new kernels use 35 to 45 percent less CPU time for
-Q8_0, Q4_0 and f16, and 15 to 35 percent less for the two small models. On the fastest runs the
-SmolLM2 Q8_0 time is unchanged (the dot product itself is the limit there), Q4_0 and f16 are about
-40 percent lower. The medians and fastest runs come from different numbers of runs (4 to 12 per
-cell), and the machine was never idle, so these are indications, not figures to quote to a decimal.
+## Where protostar is slower
 
-The quantised four-column kernels give exactly the logits of the one-column ones (a test compares
-bits), so the accuracy table does not change.
+llama.cpp processes prompts 1.2 to 2.8 times faster than protostar on every file at both thread counts: 1.2 times (one thread) and 1.5 times (four) on stories15M f32, 1.4 to 1.9 times on SmolLM2 f16 and Q8_0, 2.2 times on SmolLM2 Q4_0 and 2 to 2.8 times on the small quantised files. Generation is closer. With four threads protostar is ahead on f16 and f32 (by 12 to 14 percent), level on SmolLM2 Q8_0, ahead on stories15M Q8_0 (17 percent) and behind on the Q4_0 files (by 4 to 16 percent). With one thread it is level on the f16 and f32 files and 1.4 to 2 times slower on the quantised ones. protostar uses less memory in every row, by 6 to 41 percent.
 
-Wall-clock prompt tok/s afterwards, one thread, 64-token prompt, same conditions (single runs, best
-of 3): stories15M f32 829 (was 654), SmolLM2 Q8_0 51 (was 32).
+Both programs now scale about the same from one thread to four: protostar by 2.7 to 3.1 times on prompts, llama.cpp by 2.7 to 3.3 times.
 
-### Threads
+The quantised gap has not been explained by a measurement. A likely cause, not tested here, is that llama.cpp rearranges the weights of Q8_0 and Q4_0 files when it loads them (four rows interleaved), which lets its matrix kernel share work between rows. protostar multiplies the weights where they lie in the mapped file and does not copy them, so its memory use stays at the size of the file.
 
-Waiting threads used to spin for a long time, which took the time slice of a thread with work to do
-whenever the machine had fewer free CPUs than the program had threads. They now spin briefly, then
-yield, then sleep. Generation on stories15M f32 with four threads on four CPUs, same conditions:
-109 tok/s before, 147 after (one thread: 127 before, 130 after). The machine's other programs
-make this a rough check only.
+## What changed in this round
 
-## Memory
+Prompt speed before (commit `9d31a02`) and after (`dfc940f`), measured with alternating runs on the same files and CPUs, four runs each, best run, 64-token prompt, tok/s:
 
-Peak resident memory (`VmHWM`, which includes the pages of the mapped file that were read) while
-processing a 64-token prompt and generating 32 tokens, on one thread. The llama.cpp figures are
-`llama-bench` from build 13681 (commit `1d113fe07`, image `ghcr.io/ggml-org/llama.cpp:full`) with
-its default f16 KV cache and batch sizes. Measured on 2026-12-25 at commit `72f228c`.
-
-| file | protostar MiB | llama.cpp MiB |
+| file | one thread | four threads |
 |---|--:|--:|
-| SmolLM2-135M-Instruct f16 | 285 | 301 |
-| SmolLM2-135M-Instruct Q8_0 | 165 | 181 |
-| SmolLM2-135M-Instruct Q4_0 | 114 | 185 |
-| stories15M f32 | 77 | 121 |
-| stories15M Q8_0 | 33 | 49 |
-| stories15M Q4_0 | 30 | 45 |
+| SmolLM2-135M-Instruct f16 | 226 to 230 | 575 to 685 |
+| SmolLM2-135M-Instruct Q8_0 | 181 to 213 | 371 to 652 |
+| SmolLM2-135M-Instruct Q4_0 | 188 to 222 | 408 to 773 |
+| stories15M f32 | 3,402 to 3,526 | 7,320 to 9,016 |
+| stories15M Q8_0 | 2,793 to 3,383 | 5,046 to 9,638 |
 
-At four threads the figures are within a few MiB, except llama.cpp on stories15M f32 (117 MiB, from
-121).
+What the profile showed (SmolLM2 Q8_0, 64-token prompt, wall time of the calling thread): with one thread, the activation quantiser took 14 percent of the time (it called a library rounding function for every value), the transpose of each matrix product's output 5 percent, SwiGLU 2 percent and RoPE under 1 percent; the quantiser, the transpose, SwiGLU and RoPE all ran on the calling thread only. That serial quarter held four threads to about 2 times. The quantiser is now an AVX2 kernel with a scalar specification and a bit-for-bit test, and the other three are split over the pool. Output does not depend on the thread count. Time the caller spent waiting for workers at the end of a job was under 5 percent with four threads.
 
-## Speed comparison with llama.cpp
+## What did not help
 
-None is published. An earlier run compared protostar, started under a queue that gave it lower
-priority, with `llama-bench` in a container at normal priority on a loaded machine, so the two were
-not under the same conditions. `scripts/bench.sh` now pins both to the same CPUs at the same
-priority; the comparison is to be repeated on a machine with nothing else running.
+* **AVX-VNNI dot products.** Kernels for Q8_0 and Q4_0 using `vpdpbusd` (`_mm256_dpbusd_avx_epi32`, target feature `avxvnni`, stable since Rust 1.89, so within the crate's Rust 1.90) gave the same integers as the AVX2 kernels, but no speed-up: 1.05 against 1.06 ns per 32-value block and column in a micro-benchmark, and 4,190 against 4,222 µs per prompt token on SmolLM2 Q8_0 with one thread. A second version that avoids the `sign` instruction (flipping the activation to unsigned and cancelling the offset with the weight block's sum) did the same. The loop is not limited by the multiply-add instructions. The code was removed.
+* **Removing bounds checks** from the four-column kernels by reading through raw pointers: no measurable change. The safe version stays.
