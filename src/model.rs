@@ -16,7 +16,7 @@ use crate::gguf::{DType, Gguf, GgufError, TensorInfo};
 use crate::kernels::{Choice, Kernels};
 use crate::mmap::Bytes;
 use crate::pool::Pool;
-use crate::quant::{Q8Batch, decode_row};
+use crate::quant::{Q8Batch, QK, decode_row};
 use crate::tokenizer::{TokenId, Tokenizer, TokenizerError};
 use std::fmt;
 use std::path::Path;
@@ -545,18 +545,19 @@ impl<'a> Session<'a> {
         for (li, layer) in m.layers.iter().enumerate() {
             rms_norm(&s.x, &layer.attn_norm, c.rms_eps, c.n_embd, &mut s.xn);
             if m.uses_q8 {
-                s.xq.quantize(&s.xn, c.n_embd);
+                quantize(rt, &mut s.xq, &s.xn, c.n_embd);
             }
             matmul(rt, &layer.wq, &s.xn, &s.xq, n, &mut s.q, &mut s.tmp);
             matmul(rt, &layer.wk, &s.xn, &s.xq, n, &mut s.k, &mut s.tmp);
             matmul(rt, &layer.wv, &s.xn, &s.xq, n, &mut s.v, &mut s.tmp);
-            for t in 0..n {
-                let pos = (pos0 + t) as f32;
-                let qs = s.q.get_mut(t * q_dim..(t + 1) * q_dim).unwrap_or(&mut []);
-                rope(qs, c.head_dim, &m.inv_freq, pos);
-                let ks = s.k.get_mut(t * kv_dim..(t + 1) * kv_dim).unwrap_or(&mut []);
-                rope(ks, c.head_dim, &m.inv_freq, pos);
-            }
+            let tpc = n.div_ceil(rt.pool.threads() * 2).max(1);
+            rt.pool.for_each_chunk2(&mut s.q, tpc * q_dim, &mut s.k, tpc * kv_dim, |ci, qs, ks| {
+                for (dt, (q, k)) in qs.chunks_exact_mut(q_dim).zip(ks.chunks_exact_mut(kv_dim)).enumerate() {
+                    let pos = (pos0 + ci * tpc + dt) as f32;
+                    rope(q, c.head_dim, &m.inv_freq, pos);
+                    rope(k, c.head_dim, &m.inv_freq, pos);
+                }
+            });
             // Append this batch's keys and values to the cache.
             let cap = self.kv.capacity;
             if let (Some(kc), Some(vc)) = (self.kv.k.get_mut(li), self.kv.v.get_mut(li)) {
@@ -587,21 +588,28 @@ impl<'a> Session<'a> {
                 &mut s.att,
             );
             if m.uses_q8 {
-                s.attq.quantize(&s.att, q_dim);
+                quantize(rt, &mut s.attq, &s.att, q_dim);
             }
             matmul(rt, &layer.wo, &s.att, &s.attq, n, &mut s.proj, &mut s.tmp);
             add(&mut s.x, &s.proj);
 
             rms_norm(&s.x, &layer.ffn_norm, c.rms_eps, c.n_embd, &mut s.xn);
             if m.uses_q8 {
-                s.xq.quantize(&s.xn, c.n_embd);
+                quantize(rt, &mut s.xq, &s.xn, c.n_embd);
             }
             matmul(rt, &layer.w_gate, &s.xn, &s.xq, n, &mut s.gate, &mut s.tmp);
             matmul(rt, &layer.w_up, &s.xn, &s.xq, n, &mut s.up, &mut s.tmp);
-            s.hid.clear();
-            s.hid.extend(s.gate.iter().zip(&s.up).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u));
+            s.hid.resize(s.gate.len().min(s.up.len()), 0.0);
+            let (gate, up) = (&s.gate, &s.up);
+            rt.pool.for_each_chunk(&mut s.hid, SWIGLU_CHUNK, |ci, part| {
+                let lo = ci * SWIGLU_CHUNK;
+                let (g, u) = (gate.get(lo..lo + part.len()).unwrap_or(&[]), up.get(lo..lo + part.len()).unwrap_or(&[]));
+                for ((o, &g), &u) in part.iter_mut().zip(g).zip(u) {
+                    *o = g / (1.0 + (-g).exp()) * u;
+                }
+            });
             if m.uses_q8 {
-                s.hidq.quantize(&s.hid, c.n_ff);
+                quantize(rt, &mut s.hidq, &s.hid, c.n_ff);
             }
             matmul(rt, &layer.w_down, &s.hid, &s.hidq, n, &mut s.proj, &mut s.tmp);
             add(&mut s.x, &s.proj);
@@ -611,7 +619,7 @@ impl<'a> Session<'a> {
             let last = s.x.get((n - 1) * c.n_embd..n * c.n_embd).unwrap_or(&[]).to_vec();
             rms_norm(&last, &m.out_norm, c.rms_eps, c.n_embd, &mut s.xn);
             if m.uses_q8 {
-                s.xq.quantize(&s.xn, c.n_embd);
+                quantize(rt, &mut s.xq, &s.xn, c.n_embd);
             }
             // Only the rows that correspond to tokens in the vocabulary.
             s.logits.resize(c.n_vocab, 0.0);
@@ -626,6 +634,24 @@ impl<'a> Session<'a> {
             });
         }
     }
+}
+
+/// Values per chunk for work that is split over the pool but costs little per value.
+const SWIGLU_CHUNK: usize = 4096;
+
+/// Quantises `x`, rows of `cols`, into `q`, using the pool for large batches. Each block is
+/// independent, so the result does not depend on how the work is split.
+fn quantize(rt: &Runtime, q: &mut Q8Batch, x: &[f32], cols: usize) {
+    if !q.prepare(x.len(), cols) {
+        return;
+    }
+    let rows_per = (SWIGLU_CHUNK / cols).max(1);
+    let k = &rt.kernels;
+    let Q8Batch { scales, qs, .. } = q;
+    rt.pool.for_each_chunk2(scales, rows_per * (cols / QK), qs, rows_per * cols, |ci, sc, qv| {
+        let lo = ci * rows_per * cols;
+        k.quantize(x.get(lo..lo + qv.len()).unwrap_or(&[]), sc, qv);
+    });
 }
 
 /// `out[t] = rms_norm(x[t]) * weight`, rows of `n` elements.
@@ -717,13 +743,16 @@ fn matmul(rt: &Runtime, w: &Matrix, x: &[f32], xq: &Q8Batch, n: usize, out: &mut
             }
         }
     });
-    for (r, per_token) in tmp.chunks_exact(n).enumerate() {
-        for (t, &v) in per_token.iter().enumerate() {
-            if let Some(o) = out.get_mut(t * rows + r) {
-                *o = v;
+    let tmp: &[f32] = tmp;
+    let tokens_per = n.div_ceil(rt.pool.threads()).max(1);
+    rt.pool.for_each_chunk(out, tokens_per * rows, |ci, part| {
+        let t0 = ci * tokens_per;
+        for (dt, row) in part.chunks_exact_mut(rows).enumerate() {
+            for (r, o) in row.iter_mut().enumerate() {
+                *o = tmp.get(r * n + t0 + dt).copied().unwrap_or(0.0);
             }
         }
-    }
+    });
 }
 
 /// Causal attention for `n` new tokens starting at position `pos0`.

@@ -58,13 +58,21 @@ F32 and F16 matrices multiply float activations directly.
 versions if `is_x86_feature_detected!` says AVX2, FMA and F16C are present and the caller did not
 ask for scalar; otherwise with the scalar versions. The AVX2 functions are `#[target_feature]`
 functions that are reachable only through that table, so they cannot be called on a CPU that
-lacks the features.
+lacks the features. `protostar info` lists the sets this CPU can run and the one in use.
 
 Every kernel has a scalar twin written for clarity. Property tests run both on random input and
 require agreement within `2·n·ε·Σ|terms|`. The integer part of a quantised dot product is exact in
 both; only the order of the float additions differs, and that bound is what such a reordering can
 cost. The int8 trick (`sign`/`maddubs`) cannot saturate: the largest pair sum is 2·127·128 = 32512,
-below 32767. A test checks the extreme case.
+below 32767. A test checks every weight from -128 to 127 against every activation from -127 to 127.
+
+The trick moves the sign of the weight onto the activation, so it needs the activation never to
+be -128 (negating it would wrap). The activation quantiser stops at -127.
+
+The activation quantiser is a kernel too. It rounds half to even with `cvtps_epi32`, takes the
+block maximum the way `f32::max` does (NaN is ignored) and rounds the scale through half
+precision with F16C; a property test compares it with the scalar one, bit for bit, including
+ties, NaN and infinity.
 
 ## Threads
 

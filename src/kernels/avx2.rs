@@ -27,6 +27,7 @@ pub(super) fn table() -> Option<Kernels> {
             dot4_q8_0: dot4_q8_0_entry,
             dot4_q4_0: dot4_q4_0_entry,
             dot4_q4_1: dot4_q4_1_entry,
+            quantize: quantize_entry,
         })
     } else {
         None
@@ -79,24 +80,28 @@ fn dot4_q4_1_entry(w: &[u8], xs: &[&[f32]; 4], xq: &[&[i8]; 4]) -> [f32; 4] {
     // SAFETY: as above.
     unsafe { dot4_q4_1(w, xs, xq) }
 }
+fn quantize_entry(x: &[f32], scales: &mut [f32], qs: &mut [i8]) {
+    // SAFETY: as above.
+    unsafe { quantize(x, scales, qs) }
+}
 fn axpy_entry(a: f32, x: &[f32], y: &mut [f32]) {
     // SAFETY: as above.
     unsafe { axpy(a, x, y) }
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn hsum4(acc: [__m256; 4]) -> [f32; 4] {
+pub(super) fn hsum4(acc: [__m256; 4]) -> [f32; 4] {
     [hsum(acc[0]), hsum(acc[1]), hsum(acc[2]), hsum(acc[3])]
 }
 
 /// One half-precision value as `f32` (exact), with the F16C instruction instead of bit twiddling.
 #[target_feature(enable = "f16c")]
-fn half(h: u16) -> f32 {
+pub(super) fn half(h: u16) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(h))))
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn hsum(v: __m256) -> f32 {
+pub(super) fn hsum(v: __m256) -> f32 {
     let lo = _mm256_castps256_ps128(v);
     let hi = _mm256_extractf128_ps::<1>(v);
     let s = _mm_add_ps(lo, hi);
@@ -366,6 +371,55 @@ fn dot4_f16(w: &[u8], x: &[&[f32]; 4]) -> [f32; 4] {
         }
     }
     out
+}
+
+/// Activation quantiser: the same scales and values as [`crate::quant::quantize_blocks`].
+///
+/// The maximum ignores NaN as `f32::max` does (`max_ps` returns its second operand if either is
+/// NaN, so the running maximum goes second); NaN values become 0 as in the scalar cast;
+/// `cvtps_epi32` rounds half to even in the default rounding mode, which Rust programs run in;
+/// the values are cut to -127..=127 before the conversion (see `quantize_blocks`).
+#[target_feature(enable = "avx2,f16c")]
+fn quantize(x: &[f32], scales: &mut [f32], qs: &mut [i8]) {
+    let blocks = x.as_chunks::<QK>().0.iter().zip(scales.iter_mut()).zip(qs.as_chunks_mut::<QK>().0.iter_mut());
+    let sign = _mm256_set1_ps(-0.0);
+    // Packing interleaves the two 128-bit halves; this puts the eight 32-bit groups back in order.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for ((block, scale), q) in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` has 32 floats: four loads of 8.
+        let v = unsafe {
+            [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8)), _mm256_loadu_ps(p.add(16)), _mm256_loadu_ps(p.add(24))]
+        };
+        let mut m = _mm256_setzero_ps();
+        for x in v {
+            m = _mm256_max_ps(_mm256_andnot_ps(sign, x), m);
+        }
+        let m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        let m4 = _mm_max_ss(m4, _mm_shuffle_ps::<0x55>(m4, m4));
+        let amax = _mm_cvtss_f32(m4);
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        // The scale, rounded to half precision and back.
+        let d = _mm_set_ss(amax / 127.0);
+        *scale = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(d)));
+        let idv = _mm256_set1_ps(id);
+        let (lowest, highest) = (_mm256_set1_ps(-127.0), _mm256_set1_ps(127.0));
+        let (lowest, highest) = (_mm256_set1_ps(-128.0), _mm256_set1_ps(127.0));
+        let r = v.map(|x| {
+            let s = _mm256_mul_ps(x, idv);
+            // NaN becomes 0, and the range is cut to -127..=127 as in the scalar code, so that an
+            // infinite product (a subnormal block maximum makes `id` infinite) cannot overflow the
+            // 32-bit conversion.
+            let s = _mm256_and_ps(s, _mm256_cmp_ps::<_CMP_ORD_Q>(s, s));
+            _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(s, lowest), highest))
+        });
+        let a = _mm256_packs_epi32(r[0], r[1]);
+        let b = _mm256_packs_epi32(r[2], r[3]);
+        let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
+        // SAFETY: `q` has 32 bytes.
+        unsafe { _mm256_storeu_si256(q.as_mut_ptr().cast(), bytes) };
+    }
 }
 
 #[target_feature(enable = "avx2,fma")]

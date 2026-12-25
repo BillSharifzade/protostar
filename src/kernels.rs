@@ -54,6 +54,7 @@ pub struct Kernels {
     dot4_q8_0: Dot4Quant,
     dot4_q4_0: Dot4Quant,
     dot4_q4_1: Dot4Quant,
+    quantize: fn(&[f32], &mut [f32], &mut [i8]),
 }
 
 impl std::fmt::Debug for Kernels {
@@ -79,6 +80,7 @@ impl Kernels {
             dot4_q8_0,
             dot4_q4_0,
             dot4_q4_1,
+            quantize: crate::quant::quantize_blocks,
         }
     }
 
@@ -137,6 +139,12 @@ impl Kernels {
 }
 
 impl Kernels {
+    /// Quantises whole blocks of activations to Q8_0: see [`crate::quant::quantize_blocks`].
+    #[inline]
+    pub fn quantize(&self, x: &[f32], scales: &mut [f32], qs: &mut [i8]) {
+        (self.quantize)(x, scales, qs);
+    }
+
     /// [`Kernels::dot_row`] for four activation rows at once, reading the weight row only once.
     ///
     /// Element `c` of the result is the dot product with activation `c`. For the quantised
@@ -329,6 +337,46 @@ mod tests {
             }
         }
 
+        /// The vector activation quantiser gives the scalar one's scales and values, bit for bit.
+        #[test]
+        fn quantiser_agrees_with_scalar(
+            blocks in 1usize..12,
+            seed in any::<u64>(),
+            scale in prop_oneof![Just(0.0f32), Just(1e-30f32), 0.001f32..1000.0, Just(1e30f32)],
+            special in 0u8..4,
+        ) {
+            let Some(simd) = avx2_or_skip() else { return Ok(()) };
+            let mut state = seed | 1;
+            let mut next = move || {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                state
+            };
+            let mut x: Vec<f32> = (0..blocks * QK)
+                .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale)
+                .collect();
+            // Values on exact rounding ties, and a few non-finite ones.
+            for (i, v) in x.iter_mut().enumerate() {
+                match (special, i % 7) {
+                    (1, 0) => *v = (i % 255) as f32 - 127.0,
+                    (2, 0) => *v = f32::NAN,
+                    (2, 3) => *v = f32::INFINITY,
+                    (3, 0) => *v = -0.0,
+                    (3, 1) => *v = f32::MIN_POSITIVE / 4.0,
+                    _ => {}
+                }
+            }
+            let mut sa = vec![0.0f32; blocks];
+            let mut qa = vec![0i8; x.len()];
+            let mut sb = vec![0.0f32; blocks];
+            let mut qb = vec![0i8; x.len()];
+            Kernels::scalar().quantize(&x, &mut sa, &mut qa);
+            simd.quantize(&x, &mut sb, &mut qb);
+            prop_assert_eq!(sa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sb.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            // The dot-product kernels need -128 never to occur.
+            prop_assert!(qa.iter().all(|&q| q != i8::MIN));
+            prop_assert_eq!(qa, qb);
+        }
+
         /// Four columns at once give what four single dot products give.
         #[test]
         fn four_columns_match_single_columns(
@@ -361,9 +409,7 @@ mod tests {
                 let mut dec = vec![0.0; n];
                 decode_row(dtype, &row, &mut dec);
                 let quantised = !matches!(dtype, DType::F32 | DType::F16);
-                let mut sets = vec![Kernels::scalar()];
-                sets.extend(Kernels::avx2());
-                for k in sets {
+                for k in all_sets() {
                     let four = k.dot_row4(dtype, &row, &xf, &xs, &xq);
                     for c in 0..4 {
                         let one = k.dot_row(dtype, &row, xf[c], xs[c], xq[c]);
@@ -375,6 +421,50 @@ mod tests {
                             prop_assert!((four[c] - one).abs() <= tolerance(n, abs), "{dtype:?}: {} vs {one}", four[c]);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Every kernel set this CPU can run, scalar first.
+    fn all_sets() -> Vec<Kernels> {
+        let mut sets = vec![Kernels::scalar()];
+        sets.extend(Kernels::avx2());
+        sets
+    }
+
+    /// With both scales 1 the dot product of a block is an integer the float sum represents
+    /// exactly, so every kernel set must give exactly `32 * w * x` for every weight `w` and every
+    /// activation `x` the quantiser can produce (-127 to 127), including w = -128 and x = +-127
+    /// and the sign handling that `sign` + `maddubs`/`dpbusd` need.
+    #[test]
+    fn integer_dots_are_exact_for_every_value_pair() {
+        const ONE: [u8; 2] = 0x3c00u16.to_le_bytes();
+        for k in all_sets() {
+            for w in -128i32..=127 {
+                // A Q8_0 block of w, and a Q4_0 block of (w & 15) - 8, which is only defined for w in -8..=7.
+                let mut q8 = ONE.to_vec();
+                q8.extend(std::iter::repeat_n(w as i8 as u8, 32));
+                let mut q4 = ONE.to_vec();
+                let nib = ((w + 8) & 15) as u8;
+                q4.extend(std::iter::repeat_n(nib | (nib << 4), 16));
+                let w4 = (i32::from(nib) - 8) as f32;
+                for x in -127i32..=127 {
+                    let xq = [x as i8; 32];
+                    let got = k.dot_row(DType::Q8_0, &q8, &[], &[1.0], &xq);
+                    assert_eq!(got, (32 * w * x) as f32, "{} Q8_0 w={w} x={x}", k.name());
+                    let got = k.dot_row(DType::Q4_0, &q4, &[], &[1.0], &xq);
+                    assert_eq!(got, 32.0 * w4 * x as f32, "{} Q4_0 w={w4} x={x}", k.name());
+                    // Four columns at once, each a different multiple of x so that mixing them up shows.
+                    let xs4 = [&[1.0f32][..]; 4];
+                    let cols: [[i8; 32]; 4] = [[x as i8; 32], [-x as i8; 32], [0; 32], [x as i8; 32]];
+                    let xq4: [&[i8]; 4] = std::array::from_fn(|c| &cols[c][..]);
+                    let want = [32.0 * w4 * x as f32, -32.0 * w4 * x as f32, 0.0, 32.0 * w4 * x as f32];
+                    let got4 = k.dot_row4(DType::Q4_0, &q4, &[&[]; 4], &xs4, &xq4);
+                    assert_eq!(got4.map(|v| v + 0.0), want.map(|v| v + 0.0), "{} Q4_0 four w={w4} x={x}", k.name());
+                    let want = [(32 * w * x) as f32, (-32 * w * x) as f32, 0.0, (32 * w * x) as f32];
+                    let got4 = k.dot_row4(DType::Q8_0, &q8, &[&[]; 4], &xs4, &xq4);
+                    assert_eq!(got4.map(|v| v + 0.0), want.map(|v| v + 0.0), "{} Q8_0 four w={w} x={x}", k.name());
                 }
             }
         }

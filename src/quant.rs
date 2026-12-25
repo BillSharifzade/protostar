@@ -91,30 +91,51 @@ pub struct Q8Batch {
     pub qs: Vec<i8>,
 }
 
+/// Quantises `x` (a whole number of blocks) into one scale and 32 values per block.
+///
+/// This is the specification of the activation quantiser; the vector version in `kernels::avx2`
+/// must give the same scales and values for every input. As in the AVX2 path of ggml, a block is
+/// scaled by `127 / amax` and rounded half to even, and its scale is rounded through f16. The
+/// reference `quantize_row_q8_0_ref` multiplies by `1 / d` and rounds half away from zero; the two
+/// differ only on exact ties, but a few flipped ties are enough to move a sensitive model's logits
+/// by a few hundredths. Values are cut to -127..=127, which the scale already guarantees except when
+/// `127 / amax` overflows (a block of subnormal numbers); the dot-product kernels rely on -128 never
+/// occurring. NaN inputs give 0.
+pub fn quantize_blocks(x: &[f32], scales: &mut [f32], qs: &mut [i8]) {
+    let blocks = x.as_chunks::<QK>().0.iter().zip(scales.iter_mut()).zip(qs.as_chunks_mut::<QK>().0.iter_mut());
+    for ((block, scale), q) in blocks {
+        let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        *scale = f16_to_f32(f32_to_f16(amax / 127.0));
+        for (o, v) in q.iter_mut().zip(block) {
+            *o = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
 impl Q8Batch {
     /// Quantises `x`, interpreted as rows of `cols` elements.
     pub fn quantize(&mut self, x: &[f32], cols: usize) {
-        self.scales.clear();
-        self.qs.clear();
-        if cols == 0 || !cols.is_multiple_of(QK) || !x.len().is_multiple_of(cols) {
+        if self.prepare(x.len(), cols) {
+            quantize_blocks(x, &mut self.scales, &mut self.qs);
+        }
+    }
+
+    /// Sizes the batch for `len` values in rows of `cols`, ready for [`quantize_blocks`] to fill
+    /// `scales` and `qs`. Returns false, leaving the batch empty, if the shape is not valid.
+    pub fn prepare(&mut self, len: usize, cols: usize) -> bool {
+        if cols == 0 || !cols.is_multiple_of(QK) || !len.is_multiple_of(cols) {
             self.cols = 0;
             self.rows = 0;
-            return;
+            self.scales.clear();
+            self.qs.clear();
+            return false;
         }
         self.cols = cols;
-        self.rows = x.len() / cols;
-        self.qs.reserve(x.len());
-        for block in x.as_chunks::<QK>().0 {
-            let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let d = amax / 127.0;
-            // As in the AVX2 path of ggml: scale by 127 / amax and round half to even. The reference
-            // `quantize_row_q8_0_ref` multiplies by 1 / d and rounds half away from zero; the two
-            // differ only on exact ties, but a few flipped ties are enough to move a sensitive
-            // model's logits by a few hundredths.
-            let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
-            self.scales.push(f16_to_f32(f32_to_f16(d)));
-            self.qs.extend(block.iter().map(|v| (v * id).round_ties_even() as i8));
-        }
+        self.rows = len / cols;
+        self.scales.resize(len / QK, 0.0);
+        self.qs.resize(len, 0);
+        true
     }
 
     /// Scales and values of row `i`.

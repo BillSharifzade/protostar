@@ -297,7 +297,13 @@ fn cmd_info(a: &Args) -> CliResult<()> {
     println!("context       {} (trained)", c.n_ctx_train);
     println!("vocabulary    {} tokens", c.n_vocab);
     println!("cache         {:.1} KiB per token", (2 * 4 * c.n_layer * c.n_head_kv * c.head_dim) as f64 / 1024.0);
-    println!("kernels       {}", if Kernels::avx2().is_some() { "avx2 available" } else { "scalar only" });
+    let mut sets = vec!["scalar"];
+    sets.extend(Kernels::avx2().map(|k| k.name()));
+    println!(
+        "kernels       {} available, {} in use",
+        sets.join(", "),
+        Kernels::select(Choice::Auto).map_or("none", |k| k.name())
+    );
     Ok(())
 }
 
