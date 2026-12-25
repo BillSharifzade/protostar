@@ -16,7 +16,7 @@ THREADS=1 PATTERN='stories15M*' scripts/bench.sh   # a small run
 * llama.cpp is `llama-bench` from build 13681 (commit `1d113fe07`, image `ghcr.io/ggml-org/llama.cpp:full`) with its default f16 KV cache and batch sizes. protostar uses an f32 KV cache.
 * A 64-token prompt, then 32 generated tokens. Each run is its own process, so peak memory is per run.
 * Each cell is the best of three full passes of the script (each pass already takes the best of three runs), for both programs. A single pass moved by up to 30 percent from the next on this laptop, which changes clock speed with temperature and load; the best pass is the one closest to an idle core.
-* protostar commit `dfc940f`, 2026-12-25.
+* protostar commit `dfc940f`, 2026-12-25. The later commits change only a corner case of the quantiser (blocks of subnormal numbers), a port number and the documentation.
 
 ## protostar
 
