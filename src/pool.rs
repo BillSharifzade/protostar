@@ -6,6 +6,10 @@
 //! briefly between jobs, because matrix products arrive a few microseconds apart, and sleep
 //! on a condition variable when idle.
 //!
+//! One job runs at a time. If a second caller (another thread, or a job that calls the pool
+//! again) arrives while a job is running, it does its work serially on its own thread instead
+//! of waiting or sharing the pool's counters.
+//!
 //! This is one of the three modules in the crate that contain `unsafe`. The job closure
 //! borrows from the caller's stack, so its lifetime is erased while workers hold it; `run`
 //! does not return until every worker that took the job has finished with it.
@@ -34,6 +38,8 @@ struct Shared {
     running: AtomicUsize,
     sleepers: AtomicUsize,
     shutdown: AtomicBool,
+    /// Set while a job is published; see [`Pool::run`].
+    busy: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
     wake: Mutex<()>,
     wake_cv: Condvar,
@@ -51,6 +57,13 @@ impl std::fmt::Debug for Pool {
     }
 }
 
+/// Spins before the caller starts yielding while it waits for a worker to finish a chunk, and
+/// before an idle worker starts yielding. Each spin is a `pause`, tens of cycles.
+const CALLER_SPINS: u32 = 2_000;
+const WORKER_SPINS: u32 = 4_000;
+/// Rounds of `yield_now` before an idle worker sleeps on the condition variable.
+const WORKER_YIELDS: u32 = 50;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -67,6 +80,7 @@ impl Pool {
             running: AtomicUsize::new(0),
             sleepers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             panic: Mutex::new(None),
             wake: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -91,6 +105,9 @@ impl Pool {
     ///
     /// If `f` panics on any thread, the panic is re-raised on the caller after all threads have
     /// stopped working on the job.
+    ///
+    /// The pool runs one job at a time. A call that finds it busy (from another thread, or from
+    /// inside `f`) runs all its chunks on the calling thread.
     pub fn run(&self, n_chunks: usize, f: &(dyn Fn(usize) + Sync)) {
         if n_chunks == 0 {
             return;
@@ -100,6 +117,18 @@ impl Pool {
             return;
         }
         let sh = &*self.shared;
+        if sh.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            (0..n_chunks).for_each(f);
+            return;
+        }
+        // Released on every exit from here on, including a panic re-raised below.
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(&sh.busy);
         // SAFETY: only the lifetime is changed. The pointer is removed from `sh.job` and
         // `sh.running` has dropped to zero before this function returns, so no worker touches
         // `f` after it goes out of scope.
@@ -115,8 +144,17 @@ impl Pool {
         let own = catch_unwind(AssertUnwindSafe(|| drain(sh, f)));
         // Fence off workers that have not started, then wait for those that have.
         *lock(&sh.job) = None;
+        let mut spins = 0u32;
         while sh.running.load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+            // A worker is still inside its last chunk. Spin briefly, then give up the CPU: with
+            // fewer free CPUs than threads, spinning would burn the time slice of the very
+            // thread being waited for.
+            if spins < CALLER_SPINS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
         let theirs = lock(&sh.panic).take();
         if let Err(p) = own {
@@ -147,10 +185,12 @@ impl Pool {
         }
         let base = Base(data.as_mut_ptr());
         self.run(n, &|i| {
-            let start = i * chunk;
-            let end = (start + chunk).min(len);
-            // SAFETY: `start..end` lies inside `data`, which is exclusively borrowed for the
-            // duration of `run`, and no other call receives an overlapping range.
+            // Clamped, so that the slice below is inside `data` whatever index arrives.
+            let start = i.saturating_mul(chunk).min(len);
+            let end = start.saturating_add(chunk).min(len);
+            // SAFETY: `start <= end <= len`, so the range lies inside `data`, which is
+            // exclusively borrowed for the duration of `run`. Each index reaches this closure
+            // once, so no two calls receive overlapping ranges.
             let part = unsafe { std::slice::from_raw_parts_mut(base.at(start), end - start) };
             f(i, part);
         });
@@ -196,9 +236,14 @@ fn worker(sh: &Shared) {
                 seen = g;
                 break;
             }
-            if spins < 20_000 {
+            if spins < WORKER_SPINS {
                 spins += 1;
                 std::hint::spin_loop();
+                continue;
+            }
+            if spins < WORKER_SPINS + WORKER_YIELDS {
+                spins += 1;
+                std::thread::yield_now();
                 continue;
             }
             let mut guard = lock(&sh.wake);
@@ -303,5 +348,69 @@ mod tests {
             total.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(total.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn two_threads_can_share_one_pool() {
+        let pool = Arc::new(Pool::new(4));
+        let callers: Vec<_> = (0..4u32)
+            .map(|c| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    for round in 0..300u32 {
+                        let len = 50 + (round as usize * 7 + c as usize) % 200;
+                        let mut v = vec![0u32; len];
+                        pool.for_each_chunk(&mut v, 3 + c as usize, |i, part| {
+                            for (k, x) in part.iter_mut().enumerate() {
+                                *x = (i * (3 + c as usize) + k) as u32 + c * 1000;
+                            }
+                        });
+                        assert!(v.iter().enumerate().all(|(k, &x)| x == k as u32 + c * 1000), "caller {c} round {round}");
+                    }
+                })
+            })
+            .collect();
+        for h in callers {
+            h.join().expect("a caller finished without panicking");
+        }
+    }
+
+    #[test]
+    fn a_job_may_call_the_pool_again() {
+        let pool = Pool::new(4);
+        let mut outer = vec![0u64; 40];
+        pool.for_each_chunk(&mut outer, 5, |i, part| {
+            // Each outer chunk runs an inner job; the inner one runs on this thread.
+            let mut inner = vec![0u64; 17];
+            pool.for_each_chunk(&mut inner, 2, |j, p| {
+                for (k, x) in p.iter_mut().enumerate() {
+                    *x = (j * 2 + k) as u64;
+                }
+            });
+            let sum: u64 = inner.iter().sum();
+            for x in part.iter_mut() {
+                *x = sum + i as u64;
+            }
+        });
+        let sum: u64 = (0..17).sum();
+        assert!(outer.iter().enumerate().all(|(k, &x)| x == sum + (k / 5) as u64));
+        // The pool still works afterwards.
+        let total = AtomicU64::new(0);
+        pool.run(10, &|_| {
+            total.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(total.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn a_panic_in_a_job_releases_the_pool() {
+        let pool = Pool::new(3);
+        let r = catch_unwind(AssertUnwindSafe(|| pool.run(20, &|i| assert_ne!(i, 7))));
+        assert!(r.is_err());
+        let total = AtomicU64::new(0);
+        pool.run(20, &|_| {
+            total.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(total.load(Ordering::SeqCst), 20);
     }
 }
