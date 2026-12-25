@@ -1,6 +1,6 @@
 # protostar
 
-A CPU inference engine for Llama-family models in GGUF files, in about 5,300 lines of Rust (unit tests included) with no machine-learning framework.
+A CPU inference engine for Llama-family models in GGUF files, in about 5,700 lines of Rust (unit tests included) with no machine-learning framework.
 
 ![protostar look: 24 generated tokens, each with its probability and the alternatives the model weighed](assets/look.svg)
 
@@ -101,7 +101,7 @@ Conditions: Intel Core i7-13620H, six hardware threads, AVX2 kernels, measured o
 * The KV cache is f32. The context is capped at 2048 by default (`--ctx`).
 * One conversation at a time; there is no server.
 * Quantised files do not reproduce llama.cpp's logits exactly (see above); float files agree to about 0.01.
-* A seed gives the same text at any thread count. Other machines and C libraries were not checked; their `exp` and `sin` may round differently.
+* A seed gives the same text at any thread count. Whether it gives the same text on other CPUs or C libraries was not checked.
 * The model file is mapped, not copied. If another process truncates it while protostar runs, reading it can fault.
 * Speed was measured on one machine, under load; see docs/BENCHMARKS.md.
 
