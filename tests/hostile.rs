@@ -210,7 +210,7 @@ fn unsupported_tensor_types_are_refused_with_a_message() {
     file[type_at..type_at + 4].copy_from_slice(&12u32.to_le_bytes());
     let err = match Gguf::from_vec(file) {
         Err(e) => e.to_string(),
-        Ok(g) => Model::from_gguf(&g).err().expect("an unsupported type is an error").to_string(),
+        Ok(g) => Model::from_gguf(&g).map(|_| ()).unwrap_err().to_string(),
     };
     assert!(err.contains("ggml type 12"), "{err}");
 }
