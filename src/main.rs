@@ -337,6 +337,11 @@ fn peak_rss_mib() -> Option<f64> {
     Some(kb / 1024.0)
 }
 
+/// CPU time used so far by the calling thread, in nanoseconds, where the OS reports it.
+fn thread_cpu_ns() -> Option<u64> {
+    std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse().ok()
+}
+
 /// The best value: other work on the machine only ever slows a run down, so the best of several
 /// runs is the closest to what the program can do.
 fn best(v: &[f64], larger_is_better: bool) -> f64 {
@@ -356,13 +361,16 @@ fn cmd_bench(a: &Args) -> CliResult<()> {
     // A fixed pseudo-text: the same token ids on every machine and every run.
     let synthetic: Vec<u32> =
         (0..n_prompt as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % vocab.max(1)).collect();
-    let (mut pp, mut tg, mut ttft) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut pp, mut tg, mut ttft, mut cpu) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let reps: usize = a.num("reps")?.unwrap_or(3);
     for _ in 0..reps.max(1) {
         let mut s = Session::new(&model, &rt, ctx).map_err(|e| e.to_string())?;
-        let t = Instant::now();
+        let (t, c) = (Instant::now(), thread_cpu_ns());
         s.forward(&synthetic).map_err(|e| e.to_string())?;
         pp.push(n_prompt as f64 / t.elapsed().as_secs_f64());
+        if let (Some(c0), Some(c1)) = (c, thread_cpu_ns()) {
+            cpu.push((c1 - c0) as f64 / 1e3 / n_prompt.max(1) as f64);
+        }
         let t = Instant::now();
         let mut tok = 1 % vocab.max(1);
         for _ in 0..n_gen {
@@ -381,7 +389,7 @@ fn cmd_bench(a: &Args) -> CliResult<()> {
     let rss = peak_rss_mib().unwrap_or(f64::NAN);
     let name = Path::new(path).file_name().map_or(path.to_owned(), |f| f.to_string_lossy().into_owned());
     let row = format!(
-        "{name}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.0}\t{:.0}",
+        "{name}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.0}\t{:.0}\t{:.1}",
         model.dtype().name(),
         rt.kernels.name(),
         rt.pool.threads(),
@@ -389,10 +397,13 @@ fn cmd_bench(a: &Args) -> CliResult<()> {
         best(&tg, true),
         best(&ttft, false),
         rss,
-        load_ms
+        load_ms,
+        best(&cpu, false)
     );
     if !a.has("tsv") {
-        println!("model\tweights\tkernels\tthreads\tprompt_tok_s\tgen_tok_s\tttft_ms\tpeak_rss_mib\tload_ms");
+        println!(
+            "model\tweights\tkernels\tthreads\tprompt_tok_s\tgen_tok_s\tttft_ms\tpeak_rss_mib\tload_ms\tprompt_cpu_us_per_tok"
+        );
     }
     println!("{row}");
     Ok(())

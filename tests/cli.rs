@@ -108,7 +108,7 @@ fn bench_prints_one_row_of_numbers() {
     let out = run_ok(&["bench", m.to_str().unwrap(), "--prompt", "16", "--gen", "8", "--threads", "2", "--tsv"]);
     let row = text(&out.stdout);
     let cols: Vec<&str> = row.trim().split('\t').collect();
-    assert_eq!(cols.len(), 9, "{row}");
+    assert_eq!(cols.len(), 10, "{row}");
     assert!(cols[4].parse::<f64>().unwrap() > 0.0 && cols[5].parse::<f64>().unwrap() > 0.0);
 }
 
