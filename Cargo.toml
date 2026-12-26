@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.90"
 description = "A small CPU inference engine for GGUF Llama-family language models, with a view into every token the model chooses"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/BillSharifzade/protostar"
 readme = "README.md"
 keywords = ["llm", "gguf", "inference", "llama", "simd"]
 categories = ["command-line-utilities", "science"]
